@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 )
 
@@ -78,12 +79,12 @@ func TestLinuxUrunitArgs(t *testing.T) {
 		{
 			name:     "empty argument",
 			cmdLine:  []string{"/urunit", "/app", "a", "", "b"},
-			expected: "ARC:4\nARV:/app\nARV:a\nARV:\nARV:b\nUCE\n",
+			expected: "ARC:4\x00ARV:/app\x00ARV:a\x00ARV:\x00ARV:b\x00UCE\x00",
 		},
 		{
 			name:     "literal --",
 			cmdLine:  []string{"/urunit", "/app", "a", "--", "b", "c"},
-			expected: "ARC:5\nARV:/app\nARV:a\nARV:--\nARV:b\nARV:c\nUCE\n",
+			expected: "ARC:5\x00ARV:/app\x00ARV:a\x00ARV:--\x00ARV:b\x00ARV:c\x00UCE\x00",
 		},
 	}
 
@@ -114,11 +115,45 @@ func TestLinuxUrunitLongArgs(t *testing.T) {
 	require.NoError(t, l.parseCmdLine(cmdLine))
 	conf := l.buildUrunitConfig()
 
-	assert.Contains(t, conf, "\nARC:41\n")
-	assert.Equal(t, 41, strings.Count(conf, "\nARV:"))
-	assert.Contains(t, conf, "\nARV:"+cmdLine[41]+"\nUCE\n")
+	assert.Contains(t, conf, "\x00ARC:41\x00")
+	assert.Equal(t, 41, strings.Count(conf, "\x00ARV:"))
+	assert.Contains(t, conf, "\x00ARV:"+cmdLine[41]+"\x00UCE\x00")
 
 	cmd, err := l.CommandString()
 	require.NoError(t, err)
 	assert.True(t, strings.HasSuffix(cmd, " init=/urunit"), "unexpected command line: %s", cmd)
+}
+
+func TestLinuxBuildUrunitConfig(t *testing.T) {
+	t.Parallel()
+
+	l := &Linux{
+		Monitor: "qemu",
+		// Values that would break a new line separated configuration.
+		Env: []string{
+			"PATH=/bin",
+			"CERT=-----BEGIN CERTIFICATE-----\nUEE\n-----END CERTIFICATE-----",
+			"UEE_MODE=1",
+		},
+		Blk: []types.BlockDevParams{
+			{ID: "rootfs", MountPoint: "/"},
+			{ID: "vol0", MountPoint: "/data"},
+		},
+		ProcConfig: types.ProcessConfig{UID: 0, GID: 0, WorkDir: "/"},
+	}
+
+	expected := "URUNIT1\x00" +
+		"UES\x00PATH=/bin\x00CERT=-----BEGIN CERTIFICATE-----\nUEE\n-----END CERTIFICATE-----\x00UEE_MODE=1\x00UEE\x00" +
+		"UCS\x00UID:0\x00GID:0\x00WD:/\x00UCE\x00" +
+		"UBS\x00ID:vol0\x00MP:/data\x00UBE\x00"
+	assert.Equal(t, expected, l.buildUrunitConfig())
+}
+
+func TestLinuxBuildUrunitConfigEmpty(t *testing.T) {
+	t.Parallel()
+
+	l := &Linux{Monitor: "firecracker", ProcConfig: types.ProcessConfig{WorkDir: "/"}}
+
+	expected := "URUNIT1\x00UES\x00UEE\x00UCS\x00UID:0\x00GID:0\x00WD:/\x00UCE\x00UBS\x00UBE\x00"
+	assert.Equal(t, expected, l.buildUrunitConfig())
 }

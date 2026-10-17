@@ -509,3 +509,5 @@ Inuth
 clusterfuzzlite
 gotoolchain
 fuzzseed
+eaction
+parms

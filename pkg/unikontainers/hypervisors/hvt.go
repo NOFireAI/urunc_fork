@@ -22,8 +22,7 @@ import (
 )
 
 const (
-	HvtVmm    VmmType = "hvt"
-	HvtBinary string  = "solo5-hvt"
+	HvtBinary string = "solo5-hvt"
 )
 
 type HVT struct {

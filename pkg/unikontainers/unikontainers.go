@@ -223,18 +223,34 @@ func (u *Unikontainer) InitialSetup() error {
 		return err
 	}
 
+	monLibs := monitorHostLibs(u.UruncCfg, vmmType, rootfsParams.Type)
+	collect := func() (monitorResources, error) {
+		res, err := getMonitorResources(rfsBuilder, vmm, monCfg.DataPath, monCfg.SocketPath, monLibs, u.Spec.Mounts)
+		if err != nil {
+			return res, err
+		}
+		res.Rootfs = rootfsParams
+		return res, nil
+	}
+
 	// Collect the resources of the monitor before preSetup changes the host,
 	// so that a bad configuration fails early.
-	monLibs := monitorHostLibs(u.UruncCfg, vmmType, rootfsParams.Type)
-	monRes, err := getMonitorResources(rfsBuilder, vmm, monCfg.DataPath, monCfg.SocketPath, monLibs, u.Spec.Mounts)
+	_, err = collect()
 	if err != nil {
 		return err
 	}
-	monRes.Rootfs = rootfsParams
 
 	err = rfsBuilder.preSetup()
 	if err != nil {
 		return fmt.Errorf("pre setup step for rootfs failed: %w", err)
+	}
+
+	// The mounts of some rootfs name what preSetup creates, e.g. the disk
+	// images of an overlay-block rootfs, which do not exist before it. So
+	// the resources the monitor gets are the ones collected after it.
+	monRes, err := collect()
+	if err != nil {
+		return err
 	}
 
 	// preSetup copies the file mounts of the container, which might be in a
@@ -433,6 +449,10 @@ func getMonitorResources(rfs rootfsBuilder, vmm types.VMM, monitorDataPath strin
 	}
 
 	res.PreStartCmd = rfs.preStartCmd()
+	if extras, ok := rfs.(guestExtras); ok {
+		res.VirtiofsExports, res.PreStartCmds = extras.virtiofsExports()
+		res.InitrdFiles = extras.initrdFiles()
+	}
 
 	// The mounts of the monitor come after the rest, so that its host
 	// libraries can be checked against them. They are still mounted first, so
@@ -496,7 +516,7 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 	}
 	var mounts []specs.Mount
 	switch rootfsParams.Type {
-	case "block", "initrd", "virtiofs", "9pfs":
+	case "block", "initrd", "virtiofs", "9pfs", rootfsOverlayBlock:
 		var err error
 		mounts, err = onlyBindMounts(u.Spec.Mounts)
 		if err != nil {
@@ -520,6 +540,19 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 			containerBoot:   u.isContainerBoot(),
 			bootKernelHost:  u.State.Annotations[annotBootKernel],
 			bootInitrdHost:  u.State.Annotations[annotBootInitrd],
+		}, nil
+	case rootfsOverlayBlock:
+		return &overlayBlockRootfs{
+			mounts:         mounts,
+			mountedPath:    rootfsParams.MountedPath,
+			cacheDir:       u.UruncCfg.Runtime.RootfsCache,
+			mke2fs:         u.UruncCfg.ExtraBins["mke2fs"].Path,
+			vfsdConfig:     u.UruncCfg.ExtraBins["virtiofsd"],
+			memory:         memory,
+			bootKernelHost: u.State.Annotations[annotBootKernel],
+			bootInitrdHost: u.State.Annotations[annotBootInitrd],
+			containerUID:   user.UID,
+			containerGID:   user.GID,
 		}, nil
 	case "initrd":
 		return initrdRootfs{
@@ -683,6 +716,8 @@ func (u *Unikontainer) buildMonitorSpec(rootfsParams types.RootfsParams, monRes 
 	}
 
 	vmmArgs.Sharedfs = monRes.Sharedfs
+	vmmArgs.VirtiofsExports = monRes.VirtiofsExports
+	guest.InitrdFiles = monRes.InitrdFiles
 
 	if u.isContainerBoot() {
 		// Generic container boot: the image ships no kernel, so the monitor
@@ -716,6 +751,7 @@ func (u *Unikontainer) buildMonitorSpec(rootfsParams types.RootfsParams, monRes 
 	mSpec.ExecArgs = vmmArgs
 	mSpec.GuestParams = guest
 	mSpec.PreStartCmd = monRes.PreStartCmd
+	mSpec.PreStartCmds = monRes.PreStartCmds
 	// A monitor without a tap hands the container's resolv.conf, mounted in
 	// its rootfs, to the guest. The others get the nameserver out of it,
 	// resolved once here in the builder shared by both the libcontainer and
@@ -908,13 +944,15 @@ func (u *Unikontainer) Exec(metrics m.Writer) error {
 	// socket it creates is then root-owned; while still root, wait for it and
 	// relax its mode so the monitor can connect after dropping to the container
 	// user.
-	err = spawnProcess(monRes.PreStartCmd)
-	if err != nil {
-		return err
-	}
-	if sock := vhostSocketPath(monRes.PreStartCmd); sock != "" {
-		if err = waitAndChmodSocket(sock, 0o666, 5*time.Second); err != nil {
+	for _, cmd := range append([][]string{monRes.PreStartCmd}, monRes.PreStartCmds...) {
+		err = spawnProcess(cmd)
+		if err != nil {
 			return err
+		}
+		if sock := vhostSocketPath(cmd); sock != "" {
+			if err = waitAndChmodSocket(sock, 0o666, 5*time.Second); err != nil {
+				return err
+			}
 		}
 	}
 

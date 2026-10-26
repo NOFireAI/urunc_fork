@@ -30,7 +30,7 @@ type HVT struct {
 	binary     string
 }
 
-func (h *HVT) Signal(pid int, signal unix.Signal) error {
+func (h *HVT) Signal(pid int, signal unix.Signal, _ string) error {
 	return signalProcess(pid, signal)
 }
 

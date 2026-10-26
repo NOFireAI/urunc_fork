@@ -601,3 +601,10 @@ trimpath
 userspace
 vblock
 wdir
+GPIO
+SARIF
+actionlint
+commitlint
+grepped
+linted
+shellcheck

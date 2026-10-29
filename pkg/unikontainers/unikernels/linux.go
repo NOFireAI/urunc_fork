@@ -214,9 +214,10 @@ func (l *Linux) CommandString() (string, error) {
 	}
 	if l.App != "" {
 		initParams := rdinit + "init=" + l.App
-		// urunit takes the application command from its configuration, one
-		// record per argument. Without such records, e.g. for a container
-		// boot, whose /init hands the command over to urunit, it stays here.
+		// The kernel command line cannot carry an arbitrary argument list: it
+		// drops quotes and empty arguments, a "--" in the command cuts it off,
+		// and it is truncated at 2048 bytes. urunit reads the command from its
+		// configuration instead, one record per argument.
 		if !l.InitrdConf || len(l.Args) == 0 {
 			initParams += " -- " + l.Command
 		}
@@ -409,6 +410,7 @@ func (l *Linux) parseContainerBootCmdLine(cmdLine []string) error {
 	}
 
 	l.App = containerBootInit
+	l.Args = cmdLine
 	l.Command = strings.Join(normalizeArgs(cmdLine), " ")
 
 	return nil
@@ -508,8 +510,12 @@ func initrdFileNameOK(name string) bool {
 // buildUrunitConfig creates the configuration content for urunit from the
 // guest's environment, process identity and block mounts.
 func (l *Linux) buildUrunitConfig() string {
+	// Only urunit reads the command from its configuration. Any other init
+	// gets it on the kernel command line.
 	proc := l.ProcConfig
-	proc.Args = l.Args
+	if l.InitrdConf {
+		proc.Args = l.Args
+	}
 	return BuildUrunitConfig(l.Env, proc, l.Blk, l.Monitor)
 }
 

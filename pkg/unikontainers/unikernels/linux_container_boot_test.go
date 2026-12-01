@@ -170,10 +170,12 @@ func TestLinuxContainerBootInitRequiresInitrd(t *testing.T) {
 	assert.ErrorContains(t, err, "boot initrd")
 }
 
-// hull on macOS builds its container boot command lines here too. A virtiofs
-// root is the /vz-init role's own virtiofs tag, so no root= goes with it; a
-// block root names /dev/vda. Vz reboots on a reset, so its guest powers off
-// at the end and only stops on a panic; hvi exits on either.
+// hull on macOS builds its container boot command lines here too. Every one
+// starts /init. A virtiofs root is the tag rootfs, named with root= and
+// rootfstype=; a block root names /dev/vda; an overlay-block root is named by
+// the initrd's markers, so its line names no root. Vz reboots on a reset, so
+// its guest powers off at the end and only stops on a panic; hvi exits on
+// either.
 func TestLinuxDarwinContainerBoot(t *testing.T) {
 	t.Parallel()
 
@@ -189,11 +191,26 @@ func TestLinuxDarwinContainerBoot(t *testing.T) {
 	cmdline, err := vz.CommandString()
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(cmdline, "panic=0 "), cmdline)
-	for _, want := range []string{"console=hvc0", "ip=dhcp", "URUNIT_POWEROFF=1", "rdinit=/vz-init"} {
+	for _, want := range []string{"console=hvc0", "ip=dhcp", "URUNIT_POWEROFF=1",
+		"root=rootfs", "rootfstype=virtiofs", "rdinit=/init"} {
 		assert.Contains(t, strings.Fields(cmdline), want)
 	}
-	assert.NotContains(t, cmdline, "root=")
+	assert.NotContains(t, cmdline, "vz-init")
+	assert.NotContains(t, cmdline, "fs0")
 	assert.NotContains(t, cmdline, " -- ")
+
+	overlayBlock := &Linux{
+		Monitor:       "hvi",
+		RootFsType:    "overlay-block",
+		ContainerBoot: true,
+		InitrdConf:    true,
+		ProcConfig:    types.ProcessConfig{Args: []string{"/bin/sh"}},
+		hostOS:        "darwin",
+	}
+	cmdline, err = overlayBlock.CommandString()
+	require.NoError(t, err)
+	assert.NotContains(t, cmdline, "root=")
+	assert.True(t, strings.HasSuffix(cmdline, " rdinit=/init"), cmdline)
 
 	hvi := &Linux{
 		Monitor:       "hvi",

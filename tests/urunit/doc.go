@@ -16,7 +16,7 @@
 // the host side of urunc. The guest side is urunit, a static C binary from
 // https://github.com/NOFireAI/urunit, at the commit
 // packaging/container-initrd/urunit.pin names. It runs as the early init
-// (/init, /vz-init), as the supervisor (PID 1) of the container application
+// (/init), as the supervisor (PID 1) of the container application
 // and as the exec agent.
 //
 // The tests drive the binary with the pkg/agentproto client, so a change to

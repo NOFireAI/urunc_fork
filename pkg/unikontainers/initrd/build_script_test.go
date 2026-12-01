@@ -91,7 +91,7 @@ func TestBuildScriptSingleLayout(t *testing.T) {
 	stub := writeStub(t, t.TempDir(), "urunit")
 	out, _ := runBuildScript(t, "URUNIT="+stub)
 	got := listArchive(t, out)
-	want := []string{"dev", "init -> urunit", "newroot", "proc", "run", "sys", "urunit", "vz-init -> urunit"}
+	want := []string{"dev", "init -> urunit", "newroot", "proc", "run", "sys", "urunit"}
 	if !slices.Equal(got, want) {
 		t.Errorf("single layout = %v, want %v", got, want)
 	}
@@ -152,8 +152,8 @@ done
 			if i < 0 || i+1 >= len(a) || a[i+1] != tc.platform {
 				t.Errorf("arguments = %v, want --platform %s", a, tc.platform)
 			}
-			if got := listArchive(t, out); !slices.Contains(got, "vz-init -> urunit") {
-				t.Errorf("archive = %v, want the vz-init symlink", got)
+			if got := listArchive(t, out); !slices.Contains(got, "init -> urunit") {
+				t.Errorf("archive = %v, want the init symlink", got)
 			}
 		})
 	}

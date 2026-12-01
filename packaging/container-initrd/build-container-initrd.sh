@@ -6,8 +6,8 @@
 #
 # Default layout: one static C binary, urunit, in three roles
 #   /urunit        early init, PID 1 supervisor and exec agent in one binary
-#   /init          symlink to urunit (the role is picked from argv[0])
-#   /vz-init       symlink to urunit; hull on macOS boots it with rdinit=/vz-init
+#   /init          symlink to urunit (the role is picked from argv[0]); every
+#                  host boots it, hull on macOS included
 #   /dev /newroot /proc /run /sys   empty mountpoints for the early init
 #
 # INITRD_LAYOUT=legacy selects the previous layout until the new one is
@@ -86,9 +86,8 @@ if [ "$layout" = single ]; then
   fi
 
   install -m0755 "$urunit_bin" "$stage/urunit"
-  # The role is picked from argv[0]: rdinit=/vz-init and the kernel's /init
-  # reach the same binary.
-  ( cd "$stage" && ln -s urunit init && ln -s urunit vz-init )
+  # The role is picked from argv[0]: /init is the early init.
+  ( cd "$stage" && ln -s urunit init )
   # Mountpoints the early init uses.
   mkdir -p "$stage/proc" "$stage/sys" "$stage/dev" "$stage/newroot" "$stage/run"
 else

@@ -93,20 +93,20 @@ type LinuxNet struct {
 // The package tests pin it to linux.
 var hostOS = runtime.GOOS
 
-// containerBootVzInit is the init hull's macOS container boots start for a
-// virtiofs root. It mounts the virtiofs tag rootfs itself, so the command line
-// names no root for it.
-const containerBootVzInit = "/vz-init"
+// hullRootfsTag is the virtiofs tag hull shares a container's root under on
+// macOS. urunc's own virtiofs roots are fs0.
+const hullRootfsTag = "rootfs"
 
-// vzInitBoot reports whether a container boot starts containerBootVzInit:
-// hull on macOS, with the image root shared over virtiofs. A block root, and
-// every Linux host, boots containerBootInit with the root on the command line.
-func (l *Linux) vzInitBoot() bool {
+// darwinContainerBoot reports whether this is a container boot for hull on
+// macOS, whose root and boot files differ from a Linux host's: the root is the
+// virtiofs tag rootfs, and hull appends /urunc-cmd and /urunc-env to the boot
+// initrd instead of urunit.conf.
+func (l *Linux) darwinContainerBoot() bool {
 	host := l.hostOS
 	if host == "" {
 		host = hostOS
 	}
-	return l.ContainerBoot && host == "darwin" && l.RootFsType == "virtiofs"
+	return l.ContainerBoot && host == "darwin"
 }
 
 func IsIPInSubnet(ln LinuxNet) bool {
@@ -166,14 +166,10 @@ func (n LinuxNet) ipParam(hostname string) string {
 }
 
 // initEntry is the init the kernel starts: the application, or for a
-// container boot the boot initrd's /init, which is /vz-init for hull's
-// virtiofs root on macOS.
+// container boot the boot initrd's /init, on every host and under every root.
 func (l *Linux) initEntry() string {
 	if !l.ContainerBoot || (l.App != "" && l.App != containerBootInit) {
 		return l.App
-	}
-	if l.vzInitBoot() {
-		return containerBootVzInit
 	}
 	return containerBootInit
 }
@@ -236,10 +232,14 @@ func (l *Linux) CommandString() (string, error) {
 		rootParams += "trans=virtio,version=9p2000.L,msize=5000000,cache=mmap,posixacl"
 		bootParams += " " + rootParams
 	case "virtiofs":
-		if !l.vzInitBoot() {
-			rootParams := "root=fs0 rw rootfstype=virtiofs"
-			bootParams += " " + rootParams
+		rootParams := "root=fs0 rw rootfstype=virtiofs"
+		if l.darwinContainerBoot() {
+			// /init mounts the root from root= and rootfstype=, and takes its
+			// mount options from rootflags= only. hull asks for an overlay over
+			// it with a marker in the initrd when the share is read-only.
+			rootParams = "root=" + hullRootfsTag + " rootfstype=virtiofs"
 		}
+		bootParams += " " + rootParams
 	case "overlay-block":
 		// The initrd's /urunc-rootfs-lower and /urunc-rootfs-upper name the
 		// root, and /init refuses a root= next to them.

@@ -142,40 +142,41 @@ supervisor.
 
 | Role        | Selected by                                  | Job                                                                                                      |
 |-------------|----------------------------------------------|----------------------------------------------------------------------------------------------------------|
-| init        | `/init` or `URUNIT_MODE=init`                | Early init for `rdinit=/init`. The root comes from `root=`, `rootfstype=` and `rootflags=`. Any failure ends the boot. |
-| vz-init     | `/vz-init` or `URUNIT_MODE=vz-init`          | Early init for `rdinit=/vz-init` on Vz. The root is the virtiofs tag `rootfs`. Failures are logged. |
+| init        | `/init` or `URUNIT_MODE=init`                | Early init for `rdinit=/init`, on every host. The root comes from `/urunc-rootfs-lower`, or `root=`, `rootfstype=` and `rootflags=`, or hull's block image. A failure the workload depends on ends the boot. |
 | agent       | `urunit-agent` or `URUNIT_MODE=agent`        | The exec agent. It serves `pkg/agentproto` sessions until it is killed.                                  |
 | supervisor  | any other name, or `URUNIT_MODE=supervise`  | Supervisor (PID 1) of the application. It starts the agent when `/run/urunc/urunit` is executable.       |
 
-The init roles mount `/proc`, `/sys` and `/dev`, set the clock, and register
-Rosetta when asked. They then mount the root, install the files, mount the
-exports, stage the binary, move the mounts, and switch to the new root. The
-init roles become the supervisor in the same process.
+The init role mounts `/proc`, `/sys` and `/dev`, sets the clock, and
+registers Rosetta when asked. It then mounts the root, makes `/tmp`, installs
+the network files, mounts the exports, stages the binary and `urunit.conf`,
+moves the mounts, and switches to the new root, in that order on every host.
+The files land in the root and not in a host share, and an export at `/run`
+does not hide the staged binary. The init role becomes the supervisor in the
+same process.
 
-The order of the middle steps follows the script each role replaces, and it
-matters when an export covers `/tmp`, `/etc` or `/run`:
+Until urunit eddeae7 there was a second early init, `vz-init`, for hull on
+macOS: it took the virtiofs tag `rootfs` without a `root=`, put an overlay
+over it unless `/urunc-rootfs-direct` was there, and logged most failures.
+hull now names the root and asks for the overlay like any other host.
 
-- `init` stages the binary, mounts the `/urunc-mounts` exports, then installs
-  the network files, as `container-init` did.
-- `vz-init` exports `/urunc-env`, sets the root `/tmp` to 01777, installs the
-  network files, mounts the exports, and stages the binary last, as `vz-init`
-  did. The chmod and the files land in the root and not in a host share, and
-  an export at `/run` does not hide the staged binary.
-
-The init roles read these files from the initrd. A step runs only when its
+The init role reads these files from the initrd. A step runs only when its
 file is present.
 
-| File           | `init` (Linux hosts, hull with a block image)                         | `vz-init` (hull on Vz and hvi)                          |
-|----------------|---------------------------------------------------|-----------------------------------------|
-| `/urunc-epoch` | Sets the clock from the file                      | Same                                    |
-| `/urunc-rosetta` | Mounts the `rosetta` share and registers Rosetta | Same                                    |
-| `/urunc-overlay` | Mounts a tmpfs overlay over the root            | Not read; the overlay is the default    |
-| `/urunc-rootfs-direct` | Not read                                  | Mounts the root directly, not as an overlay |
-| `/urunc-mounts` | Mounts each virtiofs export under `/newroot`   | Same                                    |
-| `/urunc-resolv.conf`, `/urunc-hosts`, `/urunc-hostname` | Installed into the new root | Same, or the resolver lines of `/proc/net/pnp` |
-| `/urunc-env`   | Ignored                                           | Exported, one `KEY=VALUE` per line      |
-| `/urunc-cmd`   | Replaces the command, one argument per line       | Same                                    |
-| `/urunit.conf` | Copied to `/run/urunc/urunit.conf`, and `URUNIT_CONFIG` points at it | Ignored |
+| File           | Step |
+|----------------|------|
+| `/urunc-epoch` | Sets the clock from the file |
+| `/urunc-rosetta` | Mounts the `rosetta` share and registers Rosetta |
+| `/urunc-rootfs-lower` | Names the root: a read-only disk by serial. A `root=` next to it is refused |
+| `/urunc-overlay` | Mounts the root under an overlay with a tmpfs upper |
+| `/urunc-rootfs-upper` | Mounts the root under an overlay with this upper: a disk, the virtiofs tag `rootfs-upper`, or a tmpfs |
+| `/urunc-mounts` | Mounts each virtiofs export under `/newroot` |
+| `/urunc-resolv.conf`, `/urunc-hosts`, `/urunc-hostname` | Installed into the new root; with hull's files and no `/urunc-resolv.conf`, the resolver lines of `/proc/net/pnp` |
+| `/urunc-env`   | Exported, one `KEY=VALUE` per line (hull only) |
+| `/urunc-cmd`   | Replaces the command, one argument per line (hull only) |
+| `/urunit.conf` | Copied to `/run/urunc/urunit.conf`, and `URUNIT_CONFIG` points at it |
+
+`/urunc-rootfs-direct` is no longer read: a named root is mounted directly
+unless one of the overlay markers is there.
 
 The supervisor reads the application configuration from `URUNIT_CONFIG`. On
 a container boot, that is `/run/urunc/urunit.conf`. The file holds the
@@ -226,18 +227,18 @@ reports how many lines were dropped. A full console cannot stall the loop.
 
 The host side is unchanged. A container boot passes these to the monitor:
 
-- `rdinit=/init` for a container boot on a Linux host, and for hull with a
-  root disk image. The command line keeps the root words of the monitor. For a shared
-  filesystem, that is `root=fs0 rw rootfstype=virtiofs`. For a block device,
-  it is `root=/dev/vda rw rootfstype=<fs>`. The `/init` mounts the root from
-  these words, since the kernel does not mount it for an initramfs.
-- `rdinit=/vz-init` for hull on Vz and on hvi. hull passes no `root=` or
-  `rootfstype=`. The init takes the root from the `rootfs` virtiofs tag, or,
-  with `HULL_ROOTFS_MODE=overlay-block`, from the read-only disk
-  `/urunc-rootfs-lower` names (`block:<serial>:<fstype>`), with the overlay
-  upper on the disk `/urunc-rootfs-upper` names (`block:<serial>`, or the
-  older `block` and `virtiofs`). Disks are found by their virtio-blk serial.
-  With a disk lower or a persistent upper, every failure ends the boot.
+- `rdinit=/init` for every container boot. The command line keeps the root
+  words of the monitor. For a shared filesystem on a Linux host, that is
+  `root=fs0 rw rootfstype=virtiofs`; for hull on Vz and on hvi, it is
+  `root=rootfs rootfstype=virtiofs`, with `/urunc-overlay` in the initrd when
+  the share is read-only. For a block device, it is
+  `root=/dev/vda rw rootfstype=<fs>`. The `/init` mounts the root from these
+  words, since the kernel does not mount it for an initramfs.
+- No `root=` for an overlay-block root (`HULL_ROOTFS_MODE=overlay-block`, and
+  urunc's own on Linux): the read-only disk `/urunc-rootfs-lower` names
+  (`block:<serial>:<fstype>`) is the root, with the overlay upper on the disk
+  `/urunc-rootfs-upper` names (`block:<serial>`). Disks are found by their
+  virtio-blk serial.
 - `panic=-1`. With it, a failed init panics the kernel, the guest reboots, and
   the monitor exits. A failed container boot then fails instead of hanging.
 - `console=` for the console the monitor provides.
@@ -250,7 +251,7 @@ The host side is unchanged. A container boot passes these to the monitor:
 For a container boot the environment is not on the command line. It is in the
 `urunit.conf` file appended to the initrd.
 
-Both modes mount `cgroup2` on `/sys/fs/cgroup` in the new root, and write an
+The init mounts `cgroup2` on `/sys/fs/cgroup` in the new root, and write an
 `/etc/hosts` with the loopback names when neither the image nor hull has one,
 as hull-assets' `vz-init` does.
 

@@ -23,8 +23,8 @@ import (
 )
 
 // TestLinuxConsolePerMonitor pins the whole kernel command line of a Linux
-// guest on each monitor. QEMU and Vz get the virtio console. The others keep
-// the console they had before Vz was added.
+// guest on each monitor. QEMU, Vz and Cloud Hypervisor get the virtio console
+// on every architecture. Firecracker and hvi keep their UART.
 func TestLinuxConsolePerMonitor(t *testing.T) {
 	t.Parallel()
 
@@ -37,10 +37,8 @@ func TestLinuxConsolePerMonitor(t *testing.T) {
 		virtioConsole = "console=hvc0 8250.nr_uarts=0"
 	)
 
-	cloudHypervisorConsole := "console=ttyS0"
 	hviConsole := "console=ttyS0"
 	if runtime.GOARCH == "arm64" {
-		cloudHypervisorConsole = "console=hvc0"
 		hviConsole = "console=ttyAMA0"
 	}
 
@@ -51,7 +49,7 @@ func TestLinuxConsolePerMonitor(t *testing.T) {
 		{"qemu", virtioConsole},
 		{"vz", virtioConsole},
 		{"firecracker", "console=ttyS0"},
-		{"cloud-hypervisor", cloudHypervisorConsole},
+		{"cloud-hypervisor", virtioConsole},
 		{"hvi", hviConsole},
 	}
 

@@ -65,6 +65,26 @@ func TestCloudHypervisorBuildExecCmd(t *testing.T) {
 			mustNotContain: []string{"--api-socket"},
 		},
 		{
+			name: "hvc0 guest console renders a virtio console and no serial port",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       "console=hvc0 8250.nr_uarts=0 " + testCommand,
+			},
+			unikernel:      &fakeUnikernel{},
+			mustContain:    []string{"--console tty --serial off"},
+			mustNotContain: []string{"--serial tty"},
+		},
+		{
+			name: "ttyS0 guest console keeps the serial port on the tty",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       "console=ttyS0 " + testCommand,
+			},
+			unikernel:      &fakeUnikernel{},
+			mustContain:    []string{"--console off --serial tty"},
+			mustNotContain: []string{"--console tty"},
+		},
+		{
 			name: "no block device renders no --disk",
 			args: types.ExecArgs{
 				UnikernelPath: testKernelPath,

@@ -36,6 +36,9 @@ var monCaps = []string{"CAP_NET_ADMIN"}
 func monitorOCISpec(spec *specs.Spec, monRes monitorResources, rootfsParams types.RootfsParams) *specs.Spec {
 	monSpec := *spec
 	monSpec.Root = &specs.Root{Path: rootfsParams.MonRootfs, Readonly: false}
+	// The host files (the boot files and the gateway's socket) are no mounts
+	// of the spec, since libcontainer would follow symlinks in their paths.
+	// The mount-host-files hook mounts them (see BuildContainerConfig).
 	monSpec.Mounts = monRes.Mounts
 
 	process := *spec.Process

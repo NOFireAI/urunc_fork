@@ -15,6 +15,7 @@
 package unikontainers
 
 import (
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -308,4 +309,85 @@ func TestVAccelDevicesOverAgentDevicesAsRoot(t *testing.T) {
 	require.NoError(t, os.Remove(filepath.Join(monRootfs, "dev", "zero")))
 	require.NoError(t, setupDevices(monRootfs, missingDevices(have, []specs.LinuxDevice{zero, null}), false))
 	assert.FileExists(t, filepath.Join(monRootfs, "dev", "zero"))
+}
+
+func TestGuestCIDOf(t *testing.T) {
+	t.Parallel()
+	st := &specs.State{ID: "ctr", Annotations: map[string]string{}}
+	assert.Equal(t, idToGuestCID("ctr"), guestCIDOf(st), "a container without a drawn CID")
+
+	st.Annotations[stateGuestCID] = "123456"
+	assert.Equal(t, 123456, guestCIDOf(st))
+	u := &Unikontainer{State: st}
+	assert.Equal(t, uint32(123456), u.AgentVsockCID())
+	assert.Equal(t, uint32(123456), u.AgentTransportInfo().CID)
+
+	for _, bad := range []string{"", "2", "4294967295", "-5", "x"} {
+		st.Annotations[stateGuestCID] = bad
+		assert.Equal(t, idToGuestCID("ctr"), guestCIDOf(st), "%q", bad)
+	}
+}
+
+func TestRandomGuestCID(t *testing.T) {
+	t.Parallel()
+	seen := map[int]bool{}
+	for range 64 {
+		cid, err := randomGuestCID()
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, cid, minGuestCID)
+		assert.LessOrEqual(t, cid, maxGuestCID)
+		seen[cid] = true
+	}
+	assert.Greater(t, len(seen), 60, "the CIDs are not random")
+}
+
+func TestAllocGuestCID(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeState := func(id string, annot map[string]string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, id), 0o700))
+		data, err := json.Marshal(specs.State{ID: id, Annotations: annot})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(root, id, stateFilename), data, 0o600))
+	}
+	// A container with a drawn CID, one created before CIDs were drawn, a
+	// container urunc handed to runc, and the libcontainer state directory.
+	writeState("drawn", map[string]string{annotType: "linux", stateGuestCID: "1000"})
+	writeState("old", map[string]string{annotType: "linux"})
+	writeState("runc", map[string]string{stateGuestCID: "3000"})
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "libcontainer"), 0o700))
+	// The container's own state does not hold a CID back.
+	writeState("self", map[string]string{annotType: "linux", stateGuestCID: "4000"})
+
+	draws := func(cids ...int) func() (int, error) {
+		return func() (int, error) {
+			cid := cids[0]
+			if len(cids) > 1 {
+				cids = cids[1:]
+			}
+			return cid, nil
+		}
+	}
+
+	cid, err := allocGuestCID(root, "self", draws(1000, idToGuestCID("old"), 2000))
+	require.NoError(t, err)
+	assert.Equal(t, 2000, cid)
+
+	cid, err = allocGuestCID(root, "self", draws(3000))
+	require.NoError(t, err)
+	assert.Equal(t, 3000, cid, "a runc container has no CID")
+
+	cid, err = allocGuestCID(root, "self", draws(4000))
+	require.NoError(t, err)
+	assert.Equal(t, 4000, cid)
+
+	_, err = allocGuestCID(root, "self", draws(1000))
+	require.Error(t, err)
+
+	_, err = allocGuestCID(root, "self", func() (int, error) { return 0, errors.New("no entropy") })
+	require.ErrorContains(t, err, "no entropy")
+
+	cid, err = allocGuestCID(filepath.Join(root, "missing"), "self", draws(1000))
+	require.NoError(t, err)
+	assert.Equal(t, 1000, cid)
 }

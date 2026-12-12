@@ -61,7 +61,7 @@ type UruncRuntime struct {
 	// VAccel is required to accept vAccel related annotations.
 	VAccel bool `toml:"vAccel"`
 	// AnnotationHostDirs are the host directories the host path annotations
-	// (bootKernel and bootInitrd) may name a file under, after
+	// (bootKernel, bootInitrd and netSocket) may name a file under, after
 	// symlinks are resolved. An empty list refuses them all. Only create
 	// checks them, so they are not recorded in state.json.
 	AnnotationHostDirs []string `toml:"annotation_host_dirs"`
@@ -168,6 +168,7 @@ func defaultMonitorsConfig() map[string]types.MonitorConfig {
 		"spt":                 {DefaultMemoryMB: defaultMonitorMemoryMB, DefaultVCPUs: defaultMonitorVCPUs},
 		"firecracker":         {DefaultMemoryMB: defaultMonitorMemoryMB, DefaultVCPUs: defaultMonitorVCPUs},
 		"cloud-hypervisor":    {DefaultMemoryMB: defaultMonitorMemoryMB, DefaultVCPUs: defaultMonitorVCPUs},
+		"hvi":                 {DefaultMemoryMB: defaultMonitorMemoryMB, DefaultVCPUs: defaultMonitorVCPUs},
 		"hyperlight-unikraft": {DefaultMemoryMB: defaultMonitorMemoryMB, DefaultVCPUs: defaultMonitorVCPUs},
 	}
 }

@@ -149,6 +149,7 @@ func (l *Linux) CommandString() (string, error) {
 		// amd64 and arm64.
 		consoleStr = "console=hvc0 8250.nr_uarts=0"
 	case l.Monitor == "hvi" && runtime.GOARCH == "arm64":
+		// hvi has no virtio console. Its arm64 UART is a PL011.
 		consoleStr = "console=ttyAMA0"
 	case l.Monitor == "qemu" && runtime.GOARCH == "arm64":
 		// Any other Linux guest brings its own kernel, which may lack a
@@ -286,7 +287,7 @@ func (l *Linux) MonitorBlockCli() []types.MonitorBlockArgs {
 				Path: aBlock.Source,
 			})
 		}
-	case "cloud-hypervisor":
+	case "cloud-hypervisor", "hvi":
 		for _, aBlock := range l.Blk {
 			blkArgs = append(blkArgs, types.MonitorBlockArgs{
 				ID:   aBlock.ID,
@@ -321,7 +322,7 @@ func (l *Linux) MonitorCli() types.MonitorCliArgs {
 			extraCliArgs.ExtraInitrd = urunitConfPath
 		}
 		return extraCliArgs
-	case "firecracker", "cloud-hypervisor":
+	case "firecracker", "cloud-hypervisor", "hvi":
 		if l.urunitConfAsInitrd() {
 			return types.MonitorCliArgs{
 				ExtraInitrd: urunitConfPath,

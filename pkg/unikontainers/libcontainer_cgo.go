@@ -26,6 +26,7 @@ package unikontainers
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/opencontainers/cgroups"
 	// Registers the cgroup device-rule setter (DevicesSetV1/V2). Without this
@@ -92,6 +93,24 @@ func (u *Unikontainer) BuildContainerConfig(systemdCgroup bool) (*configs.Config
 			Env:  []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"},
 		})
 		config.Hooks[configs.CreateContainer] = append(configs.HookList{hook}, config.Hooks[configs.CreateContainer]...)
+	}
+	// The host files are mounted after the staged mounts, as on the direct
+	// path, and before the hooks of the spec, which see the final mounts.
+	if len(monRes.HostFiles) > 0 {
+		if config.Hooks == nil {
+			config.Hooks = configs.Hooks{}
+		}
+		hook := configs.NewCommandHook(&configs.Command{
+			Path: "/proc/self/exe",
+			Args: append([]string{"urunc", MountHostFilesArgv}, mountHostFilesArgs(config.Rootfs, monRes.HostFiles)...),
+			Env:  []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"},
+		})
+		hooks := config.Hooks[configs.CreateContainer]
+		at := 0
+		if len(monRes.StagedMounts) > 0 {
+			at = 1
+		}
+		config.Hooks[configs.CreateContainer] = slices.Insert(slices.Clone(hooks), at, configs.Hook(hook))
 	}
 
 	return config, nil

@@ -362,6 +362,202 @@ func TestGetBlockResources(t *testing.T) {
 	assert.EqualError(t, err, "failed to get the block devices of the guest: unmount failed")
 }
 
+// setupRootfs is a rootfsBuilder that counts the steps that change the host
+// and fails postSetup with postErr.
+type setupRootfs struct {
+	fakeRootfs
+	preSetups, blockDevs *int
+	postErr              error
+}
+
+func (f setupRootfs) preSetup() error { *f.preSetups++; return nil }
+func (f setupRootfs) getBlockDevs() ([]types.BlockDevParams, error) {
+	*f.blockDevs++
+	return f.fakeRootfs.getBlockDevs()
+}
+func (f setupRootfs) postSetup() error { return f.postErr }
+
+// The urunit configuration, the exec agent's device and the guest CID are
+// checked before anything changes the host, and a later step that fails before monitor.json is stored mounts the
+// block volumes back, since Delete can restore them only from monitor.json.
+func TestSetupMonitorResources(t *testing.T) {
+	t.Parallel()
+
+	vol := types.BlockDevParams{
+		Source:         filepath.Join(t.TempDir(), "loop"),
+		HostMountPoint: t.TempDir(),
+		FsType:         "ext4",
+	}
+	collect := func() (monitorResources, error) { return monitorResources{}, nil }
+	noVsock := func(path string) (specs.LinuxDevice, error) {
+		return specs.LinuxDevice{}, errors.New(path + " is missing")
+	}
+	vsock := func(path string) (specs.LinuxDevice, error) {
+		return specs.LinuxDevice{Path: path, Type: "c", Major: 10, Minor: 241}, nil
+	}
+	newCase := func(rootDir string, postErr error) (*Unikontainer, setupRootfs) {
+		u := &Unikontainer{
+			State: &specs.State{ID: "c", Annotations: map[string]string{
+				annotType:       "linux",
+				annotBootKernel: "/boot/vmlinuz",
+				annotBootInitrd: "/boot/initrd",
+			}},
+			Spec: &specs.Spec{
+				Process: &specs.Process{Args: []string{"/bin/sh"}},
+				Linux:   &specs.Linux{},
+			},
+			RootDir: rootDir,
+			BaseDir: filepath.Join(t.TempDir(), "c"),
+		}
+		rfs := setupRootfs{
+			fakeRootfs: fakeRootfs{blockArgs: []types.BlockDevParams{vol}},
+			preSetups:  new(int),
+			blockDevs:  new(int),
+			postErr:    postErr,
+		}
+		return u, rfs
+	}
+
+	// No vhost-vsock on the host: nothing is set up.
+	u, rfs := newCase(t.TempDir(), nil)
+	_, err := u.setupMonitorResources(rfs, types.RootfsParams{}, hypervisors.QemuVmm, collect, noVsock)
+	require.ErrorContains(t, err, vhostVsockDevice+" is missing")
+	assert.Zero(t, *rfs.preSetups)
+	assert.Zero(t, *rfs.blockDevs, "the block volumes were unmounted")
+
+	// A value the guest's urunit configuration can not carry: nothing is
+	// set up, so the container rootfs stays mounted.
+	u, rfs = newCase(t.TempDir(), nil)
+	u.Spec.Process.Env = []string{"A=b\x00UID:0"}
+	_, err = u.setupMonitorResources(rfs, types.RootfsParams{}, hypervisors.QemuVmm, collect, vsock)
+	require.ErrorContains(t, err, "the container's process can not be passed to the guest")
+	assert.Zero(t, *rfs.preSetups, "the rootfs was set up")
+	assert.Zero(t, *rfs.blockDevs, "the block volumes were unmounted")
+	assert.Empty(t, u.State.Annotations[stateGuestCID], "a guest CID was drawn")
+
+	// No guest CID to draw: nothing is set up.
+	notDir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notDir, nil, 0o600))
+	u, rfs = newCase(notDir, nil)
+	_, err = u.setupMonitorResources(rfs, types.RootfsParams{}, hypervisors.QemuVmm, collect, vsock)
+	require.ErrorContains(t, err, "could not list the containers")
+	assert.Zero(t, *rfs.preSetups)
+	assert.Zero(t, *rfs.blockDevs, "the block volumes were unmounted")
+
+	// postSetup fails after the volumes were unmounted: they are mounted
+	// back. The source of the volume does not exist, so the error shows the
+	// remount was tried, even without privileges.
+	u, rfs = newCase(t.TempDir(), errors.New("no init dirs"))
+	_, err = u.setupMonitorResources(rfs, types.RootfsParams{}, hypervisors.QemuVmm, collect, vsock)
+	require.ErrorContains(t, err, "post setup step for rootfs failed: no init dirs")
+	assert.ErrorContains(t, err, ", and failed to mount the block volumes back: failed to remount "+vol.Source)
+	assert.NoFileExists(t, filepath.Join(u.BaseDir, monitorFilename))
+
+	// monitor.json cannot be stored: the volumes are mounted back too.
+	u, rfs = newCase(t.TempDir(), nil)
+	u.BaseDir = filepath.Join(notDir, "c")
+	_, err = u.setupMonitorResources(rfs, types.RootfsParams{}, hypervisors.QemuVmm, collect, vsock)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, ", and failed to mount the block volumes back: failed to remount "+vol.Source)
+
+	// Otherwise monitor.json holds the volumes and the agent's device, and
+	// the state the guest CID.
+	u, rfs = newCase(t.TempDir(), nil)
+	monRes, err := u.setupMonitorResources(rfs, types.RootfsParams{}, hypervisors.QemuVmm, collect, vsock)
+	require.NoError(t, err)
+	assert.Equal(t, 1, *rfs.preSetups)
+	assert.Equal(t, []types.BlockDevParams{vol}, monRes.BlockArgs)
+	require.Len(t, monRes.Devices, 1)
+	assert.Equal(t, vhostVsockDevice, monRes.Devices[0].Path)
+	assert.NotEmpty(t, u.State.Annotations[stateGuestCID])
+	saved, err := loadMonitorResources(u.BaseDir)
+	require.NoError(t, err)
+	assert.Equal(t, monRes.BlockArgs, saved.BlockArgs)
+}
+
+// A step of InitialSetup after setupMonitorResources that fails mounts the
+// block volumes back, since Delete can not load a container without
+// state.json.
+func TestFinishSetupRestoresBlockVolumes(t *testing.T) {
+	t.Parallel()
+
+	vol := types.BlockDevParams{
+		Source:         filepath.Join(t.TempDir(), "loop"),
+		HostMountPoint: t.TempDir(),
+		FsType:         "ext4",
+	}
+	monRes := monitorResources{BlockArgs: []types.BlockDevParams{vol}}
+	notDir := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notDir, nil, 0o600))
+	newCase := func(libcontainer bool) *Unikontainer {
+		return &Unikontainer{
+			State: &specs.State{ID: "c", Annotations: map[string]string{annotType: "linux"}},
+			Spec: &specs.Spec{
+				Process: &specs.Process{Args: []string{"/bin/sh"}},
+				Linux:   &specs.Linux{},
+			},
+			BaseDir:  t.TempDir(),
+			UruncCfg: &UruncConfig{Runtime: UruncRuntime{Libcontainer: libcontainer}},
+		}
+	}
+
+	// state.json can not be written.
+	u := newCase(false)
+	u.BaseDir = filepath.Join(notDir, "c")
+	err := u.finishSetup(types.RootfsParams{}, monRes)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, ", and failed to mount the block volumes back: failed to remount "+vol.Source)
+
+	// The monitor spec can not be written.
+	u = newCase(true)
+	err = u.finishSetup(types.RootfsParams{MonRootfs: notDir}, monRes)
+	require.ErrorContains(t, err, "failed to store the monitor spec")
+	assert.ErrorContains(t, err, ", and failed to mount the block volumes back: failed to remount "+vol.Source)
+	assert.NoFileExists(t, filepath.Join(u.BaseDir, stateFilename))
+
+	// Otherwise the volumes stay unmounted for the guest.
+	u = newCase(false)
+	require.NoError(t, u.finishSetup(types.RootfsParams{}, monRes))
+	assert.FileExists(t, filepath.Join(u.BaseDir, stateFilename))
+	assert.Equal(t, specs.StateCreating, u.State.Status)
+}
+
+// A container boot whose process has a NUL in a value is refused at create:
+// the NUL would add records to the guest's urunit configuration, e.g. a UID:
+// that overrides runAsUser.
+func TestCreateRefusesUrunitConfigInjection(t *testing.T) {
+	t.Parallel()
+
+	newCase := func(proc *specs.Process) *Unikontainer {
+		return &Unikontainer{
+			State: &specs.State{ID: "c", Annotations: map[string]string{
+				annotType:       "linux",
+				annotBootKernel: "/boot/vmlinuz",
+				annotBootInitrd: "/boot/initrd",
+			}},
+			Spec:     &specs.Spec{Process: proc, Linux: &specs.Linux{}},
+			BaseDir:  t.TempDir(),
+			UruncCfg: &UruncConfig{},
+		}
+	}
+	user := specs.User{UID: 1000, GID: 1000}
+
+	for name, proc := range map[string]*specs.Process{
+		"args": {Args: []string{"/bin/sh\x00UID:0\x00GID:0"}, User: user},
+		"cwd":  {Args: []string{"/bin/sh"}, Cwd: "/\x00UID:0", User: user},
+		"env":  {Args: []string{"/bin/sh"}, Env: []string{"A=b\x00UCS\x00UID:0"}, User: user},
+	} {
+		u := newCase(proc)
+		err := u.finishSetup(types.RootfsParams{}, monitorResources{})
+		require.ErrorContains(t, err, "the container's process can not be passed to the guest", name)
+		assert.ErrorContains(t, err, "contains a NUL character", name)
+		assert.NoFileExists(t, filepath.Join(u.BaseDir, stateFilename), name)
+	}
+
+	u := newCase(&specs.Process{Args: []string{"/bin/sh", "-c", "a\nb"}, User: user})
+	require.NoError(t, u.finishSetup(types.RootfsParams{}, monitorResources{}))
+}
+
 // Only a monitor that serves the guest's sockets itself gets the container's
 // own resolv.conf mount in its rootfs, read-only, and only when there is one.
 func TestMonitorResolvConfMount(t *testing.T) {

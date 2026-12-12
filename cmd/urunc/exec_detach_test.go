@@ -140,6 +140,40 @@ func TestDetachedExecPassesALargeProcessSpec(t *testing.T) {
 // Only the guest of a generic container boot runs the exec agent. An exec into
 // any other urunc container fails at once with the reason, detached or not,
 // instead of waiting for an agent that is not there.
+func TestExecRefusesAGuestWithoutTheAgent(t *testing.T) {
+	const id = "unikernel"
+	root := t.TempDir()
+	bundle := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, "config.json"), []byte(`{"ociVersion":"1.0.2","linux":{}}`), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, id), 0o700))
+	state, err := json.Marshal(specs.State{
+		Version: specs.Version, ID: id, Status: specs.StateRunning, Bundle: bundle,
+		Annotations: map[string]string{
+			"com.urunc.unikernel.unikernelType": "unikraft",
+			"com.urunc.unikernel.hypervisor":    "qemu",
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(root, id, "state.json"), state, 0o600))
+
+	for _, detach := range []bool{true, false} {
+		args := []string{"--root", root, "exec"}
+		if detach {
+			args = append(args, "--detach")
+		}
+		args = append(args, id, "/bin/true")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		cmd := exec.CommandContext(ctx, os.Args[0], args...) //nolint:gosec // the test binary itself
+		cmd.Env = append(os.Environ(), execHelperEnv+"=1")
+		started := time.Now()
+		out, err := cmd.CombinedOutput()
+		cancel()
+		require.Error(t, err, "detach=%t", detach)
+		require.Contains(t, string(out), "container "+id+" has no exec agent", "detach=%t", detach)
+		require.Less(t, time.Since(started), 5*time.Second, "detach=%t: the exec waited for the agent", detach)
+	}
+}
+
 // A detached exec whose pid file cannot be written fails, and its proxy child
 // is killed and reaped before it starts the guest command, so nothing runs
 // for an exec that containerd records as failed.

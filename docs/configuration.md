@@ -71,7 +71,7 @@ The `[runtime]` section controls runtime-wide behavior.
 |--------|------|---------|-------------|
 | `libcontainer` | boolean | `false` | Use libcontainer to set up the monitor's execution environment |
 | `vAccel` | boolean | `false` | Enable the support of vAccel through the `com.urunc.unikernel.vAccel` and `com.urunc.unikernel.RPCAddress` annotations |
-| `annotation_host_dirs` | list of strings | `["/opt/urunc/share/guest"]` | The host directories under which the host path annotations, `com.urunc.unikernel.bootKernel` and `com.urunc.unikernel.bootInitrd`, may name a file. An empty list refuses them all, and `["/"]` allows any host file |
+| `annotation_host_dirs` | list of strings | `["/opt/urunc/share/guest"]` | The host directories under which the host path annotations, `com.urunc.unikernel.bootKernel`, `com.urunc.unikernel.bootInitrd` and `com.urunc.unikernel.netSocket`, may name a file. An empty list refuses them all, and `["/"]` allows any host file |
 
 !!! note
 
@@ -96,15 +96,19 @@ The `[runtime]` section controls runtime-wide behavior.
 
 !!! warning "Host path annotations"
 
-    `bootKernel` and `bootInitrd` name host files. urunc reads the kernel
-    and the initrd as root and hands them to the guest. The shim never takes them from an image,
+    `bootKernel`, `bootInitrd` and `netSocket` name host files. urunc reads
+    the kernel and the initrd as root and hands them to the guest, and the
+    monitor connects to the socket. The shim never takes them from an image,
     but with `pod_annotations = ["com.urunc.unikernel.*"]` in containerd's
     configuration, as [the installation](installation.md) sets it, every pod
     author can set them. `annotation_host_dirs` limits them to the
-    directories the operator lists: `urunc create` resolves the path and every
-    listed directory with their symlinks and fails unless the path is under
-    one of them. So a pod can not boot, for instance, the kubelet's client key
-    as its initrd.
+    directories the operator lists: `urunc create` fails unless the path,
+    as given, is under one of them, and then again unless the path, resolved
+    with its symlinks, is under one of the listed directories, resolved the
+    same way. So a pod can not boot, for instance, the kubelet's client key
+    as its initrd, or join a socket of the host. The error says only which
+    annotation was refused; why, and the resolved path, are in the urunc
+    debug log on the node.
 
     - List only directories that hold nothing but boot files or gateway
       sockets, such as `/opt/urunc/share/guest` for the container boot

@@ -57,10 +57,39 @@ const ContainerBootGuestInitrdPath = ContainerBootDir + "/initrd.urunc"
 const MonitorSockDir = "/run/urunc"
 
 // AgentVsockUDSPath is the monitor-rootfs path of the vsock unix socket that
-// firecracker and cloud-hypervisor create for the in-guest exec agent.
+// firecracker, cloud-hypervisor and hvi create for the in-guest exec agent.
 // Unlike qemu, which reaches a guest's vsock through the host's
-// /dev/vhost-vsock, these monitors serve vsock over this host unix socket,
-// and urunc exec asks for the agent's guest port with a "CONNECT <port>"
-// line. The path is relative to the pivoted monitor rootfs, so the host path
-// is <monRootfs>/run/urunc/urunc-agent.vsock.
+// /dev/vhost-vsock, these monitors serve vsock over this host unix socket.
+// On firecracker and cloud-hypervisor urunc exec asks for the agent's guest
+// port with a "CONNECT <port>" line. hvi relays every connection to the agent
+// port with no handshake. The path is relative to the pivoted monitor rootfs,
+// so the host path is <monRootfs>/run/urunc/urunc-agent.vsock.
 const AgentVsockUDSPath = MonitorSockDir + "/urunc-agent.vsock"
+
+// NetGatewaySocketPath is where, inside the monitor rootfs, urunc binds the
+// host socket of the user-mode network gateway the netSocket annotation
+// names. The monitor runs in that rootfs, so it reaches the socket only
+// there.
+const NetGatewaySocketPath = "/urunc-net/gateway.sock"
+
+// HostAnnotations are the urunc annotations that name things on the host
+// rather than in the image: the host kernel and initrd of a container boot,
+// the host service vAccel reaches, how the host builds the guest's root, and
+// the user-mode network gateway the host runs. Only whoever creates the
+// container may set them. urunc reads them from the spec alone, never from
+// urunc.json, and the shim never copies them into the spec from the image's
+// manifest annotations or the container's labels, which a client such as
+// nerdctl or ctr fills from the image's config. In Kubernetes whoever creates
+// the container includes the pod author, when containerd forwards the pod's
+// annotations, so the urunc configuration gates them too: [runtime] vAccel
+// the vAccel ones, and [runtime] annotation_host_dirs the host paths of
+// bootKernel, bootInitrd and netSocket, which the others need.
+var HostAnnotations = []string{
+	"com.urunc.unikernel.bootKernel",
+	"com.urunc.unikernel.bootInitrd",
+	"com.urunc.unikernel.vAccel",
+	"com.urunc.unikernel.RPCAddress",
+	"com.urunc.unikernel.netSocket",
+	"com.urunc.unikernel.netAddress",
+	"com.urunc.unikernel.netGateway",
+}

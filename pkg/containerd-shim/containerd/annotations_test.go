@@ -26,7 +26,11 @@ import (
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	imagespec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+
+	"github.com/urunc-dev/urunc/internal/constants"
 )
 
 const (
@@ -133,4 +137,31 @@ func TestFetchUruncAnnotations(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The shim takes urunc annotations from the container's labels, which
+// nerdctl and ctr fill from the image's config, but never a host one.
+func TestFetchUruncAnnotationsDropsHostKeys(t *testing.T) {
+	labels := map[string]string{
+		"com.urunc.unikernel.hypervisor": "hvi",
+		"com.urunc.unikernel.binary":     "/unikernel",
+		"org.opencontainers.image.title": "app",
+	}
+	for _, k := range constants.HostAnnotations {
+		labels[k] = "/from/the/image"
+	}
+	f := &annotationFetcher{containerLabels: labels}
+	got, err := f.fetchUruncAnnotations(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"com.urunc.unikernel.hypervisor": "hvi",
+		"com.urunc.unikernel.binary":     "/unikernel",
+	}, got)
+}
+
+func TestIsImageAnnotation(t *testing.T) {
+	assert.True(t, isImageAnnotation("com.urunc.unikernel.hypervisor"))
+	assert.False(t, isImageAnnotation("com.urunc.unikernel.netSocket"))
+	assert.False(t, isImageAnnotation("com.urunc.unikernel.bootKernel"))
+	assert.False(t, isImageAnnotation("io.kubernetes.cri.container-name"))
 }

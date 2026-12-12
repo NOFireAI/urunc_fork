@@ -445,11 +445,12 @@ func SetupNet(tuntap bool, networkType string, uid, gid uint32) (types.NetDevPar
 }
 
 // monitorHostLibs returns the host libraries of the monitor rootfs. They are
-// the ones of the monitor and, for a virtiofs rootfs, the ones of virtiofsd,
-// which runs there too.
+// the ones of the monitor and, for a rootfs that runs virtiofsd there too, the
+// ones of virtiofsd: a virtiofs rootfs, and an overlay-block rootfs, whose
+// directory volumes each get a virtiofsd.
 func monitorHostLibs(cfg *UruncConfig, vmmType string, rootfsType string) []string {
 	libs := cfg.Monitors[vmmType].HostLibs
-	if rootfsType != "virtiofs" {
+	if rootfsType != "virtiofs" && rootfsType != rootfsOverlayBlock {
 		return libs
 	}
 	// Clone, so that append never writes into the slice of the configuration.
@@ -737,6 +738,10 @@ func getMonitorResources(rfs rootfsBuilder, vmm types.VMM, vmmType hypervisors.V
 	}
 
 	res.PreStartCmd = rfs.preStartCmd()
+	if extras, ok := rfs.(guestExtras); ok {
+		res.VirtiofsExports, res.PreStartCmds = extras.virtiofsExports()
+		res.InitrdFiles = extras.initrdFiles()
+	}
 
 	// The mounts of the monitor come after the rest, so that its host
 	// libraries can be checked against them. They are still mounted first, so
@@ -882,7 +887,7 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 	}
 	var mounts []specs.Mount
 	switch rootfsParams.Type {
-	case "block", "initrd", "virtiofs", "9pfs":
+	case "block", "initrd", "virtiofs", "9pfs", rootfsOverlayBlock:
 		var err error
 		mounts, err = onlyBindMounts(u.Spec.Mounts)
 		if err != nil {
@@ -906,6 +911,19 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 			containerBoot:   u.isContainerBoot(),
 			bootKernelHost:  u.State.Annotations[annotBootKernel],
 			bootInitrdHost:  u.State.Annotations[annotBootInitrd],
+		}, nil
+	case rootfsOverlayBlock:
+		return &overlayBlockRootfs{
+			mounts:         mounts,
+			mountedPath:    rootfsParams.MountedPath,
+			cacheDir:       u.UruncCfg.Runtime.RootfsCache,
+			mke2fs:         u.UruncCfg.ExtraBins["mke2fs"].Path,
+			vfsdConfig:     u.UruncCfg.ExtraBins["virtiofsd"],
+			memory:         memory,
+			bootKernelHost: u.State.Annotations[annotBootKernel],
+			bootInitrdHost: u.State.Annotations[annotBootInitrd],
+			containerUID:   user.UID,
+			containerGID:   user.GID,
 		}, nil
 	case "initrd":
 		return initrdRootfs{
@@ -934,36 +952,6 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 			annotBlockMountPoint: u.State.Annotations[annotBlockMntPoint],
 		}, nil
 	}
-}
-
-// agentHostDevices returns the host devices the monitor of a container boot
-// needs for the transport of the exec agent, looked up with lookup. qemu opens
-// /dev/vhost-vsock to back the guest's vhost-vsock device, but it runs in the
-// pivoted monitor rootfs, which has no device nodes of its own, so that node
-// is created there, in both the libcontainer and the plain path. firecracker,
-// cloud-hypervisor and hvi serve the guest's vsock over a unix socket in the
-// monitor rootfs and need no device.
-func agentHostDevices(vmmType hypervisors.VmmType, lookup func(string) (specs.LinuxDevice, error)) ([]specs.LinuxDevice, error) {
-	if vmmType != hypervisors.QemuVmm {
-		return nil, nil
-	}
-	dev, err := lookup(vhostVsockDevice)
-	if err != nil {
-		return nil, fmt.Errorf("the exec agent of a container boot on qemu needs %s on the host: %w", vhostVsockDevice, err)
-	}
-	return []specs.LinuxDevice{dev}, nil
-}
-
-// hostArch is the architecture of the host, and of the guests urunc boots.
-// Tests replace it.
-var hostArch = runtime.GOARCH
-
-// handlesPowerButton reports whether the guest stops on a press of its power
-// button. urunit, the init of a generic container boot, stops the application
-// on the ACPI power button, which the guest has on x86. It does not watch the
-// GPIO power key of arm64, and other guests watch neither.
-func (u *Unikontainer) handlesPowerButton() bool {
-	return u.isContainerBoot() && hostArch == "amd64"
 }
 
 // AgentVsockCID returns the guest CID of the in-guest urunit-agent for this
@@ -1026,6 +1014,36 @@ func (u *Unikontainer) AgentTransportInfo() AgentTransport {
 		t.Relay = true
 	}
 	return t
+}
+
+// agentHostDevices returns the host devices the monitor of a container boot
+// needs for the transport of the exec agent, looked up with lookup. qemu opens
+// /dev/vhost-vsock to back the guest's vhost-vsock device, but it runs in the
+// pivoted monitor rootfs, which has no device nodes of its own, so that node
+// is created there, in both the libcontainer and the plain path. firecracker,
+// cloud-hypervisor and hvi serve the guest's vsock over a unix socket in the
+// monitor rootfs and need no device.
+func agentHostDevices(vmmType hypervisors.VmmType, lookup func(string) (specs.LinuxDevice, error)) ([]specs.LinuxDevice, error) {
+	if vmmType != hypervisors.QemuVmm {
+		return nil, nil
+	}
+	dev, err := lookup(vhostVsockDevice)
+	if err != nil {
+		return nil, fmt.Errorf("the exec agent of a container boot on qemu needs %s on the host: %w", vhostVsockDevice, err)
+	}
+	return []specs.LinuxDevice{dev}, nil
+}
+
+// hostArch is the architecture of the host, and of the guests urunc boots.
+// Tests replace it.
+var hostArch = runtime.GOARCH
+
+// handlesPowerButton reports whether the guest stops on a press of its power
+// button. urunit, the init of a generic container boot, stops the application
+// on the ACPI power button, which the guest has on x86. It does not watch the
+// GPIO power key of arm64, and other guests watch neither.
+func (u *Unikontainer) handlesPowerButton() bool {
+	return u.isContainerBoot() && hostArch == "amd64"
 }
 
 // HasExecAgent reports whether the guest runs urunit's exec agent, which only
@@ -1257,6 +1275,8 @@ func (u *Unikontainer) buildMonitorSpec(rootfsParams types.RootfsParams, monRes 
 	guest := u.guestParams(rootfsParams, monRes)
 
 	vmmArgs.Sharedfs = monRes.Sharedfs
+	vmmArgs.VirtiofsExports = monRes.VirtiofsExports
+
 	if u.isContainerBoot() {
 		// Generic container boot: the image ships no kernel, so the monitor
 		// boots the host kernel and boot initrd that the rootfs builder mounted
@@ -1289,6 +1309,7 @@ func (u *Unikontainer) buildMonitorSpec(rootfsParams types.RootfsParams, monRes 
 	mSpec.ExecArgs = vmmArgs
 	mSpec.GuestParams = guest
 	mSpec.PreStartCmd = monRes.PreStartCmd
+	mSpec.PreStartCmds = monRes.PreStartCmds
 	// A monitor without a tap hands the container's resolv.conf, mounted in
 	// its rootfs, to the guest. The others get the nameserver out of it,
 	// resolved once here in the builder shared by both the libcontainer and
@@ -1318,10 +1339,11 @@ func (u *Unikontainer) guestParams(rootfsParams types.RootfsParams, monRes monit
 			GID:     u.Spec.Process.User.GID,
 			WorkDir: u.Spec.Process.Cwd,
 		},
-		NetDevName: u.State.Annotations[annotNetDev],
-		BlkDevName: u.State.Annotations[annotBlkDev],
-		Rootfs:     rootfsParams,
-		Block:      monRes.BlockArgs,
+		NetDevName:  u.State.Annotations[annotNetDev],
+		BlkDevName:  u.State.Annotations[annotBlkDev],
+		Rootfs:      rootfsParams,
+		Block:       monRes.BlockArgs,
+		InitrdFiles: monRes.InitrdFiles,
 		// Mirror urunc's own log verbosity onto the guest: only a debug (or more
 		// verbose) level lets the guest log fully; otherwise it boots quietly.
 		Verbose: verboseGuestLogs(),
@@ -1536,10 +1558,11 @@ func (u *Unikontainer) Exec(metrics m.Writer) (retErr error) {
 	// container, else the container user or the host owner the container user
 	// is mapped onto. Its vhost-user socket belongs to that identity; while
 	// still root, wait for it and relax its mode so the monitor can connect
-	// after dropping to the container user.
-	preStart, err := startPreStartCmds([][]string{monRes.PreStartCmd}, u.Spec.Process.User, 5*time.Second)
+	// after dropping to the container user. If the monitor does not start,
+	// stop what was spawned.
+	preStart, err := startPreStartCmds(append([][]string{monRes.PreStartCmd}, monRes.PreStartCmds...), u.Spec.Process.User, 5*time.Second)
 	defer func() {
-		if err != nil {
+		if retErr != nil {
 			stopProcesses(preStart)
 		}
 	}()
@@ -1556,6 +1579,7 @@ func (u *Unikontainer) Exec(metrics m.Writer) (retErr error) {
 			return err
 		}
 	}
+
 	// uid/gid
 	// Setup uid, gid and additional groups for the monitor process
 	err = setupUser(u.Spec.Process.User)

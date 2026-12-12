@@ -268,6 +268,7 @@ func TestMonitorHostLibs(t *testing.T) {
 	assert.Equal(t, []string{"/usr/lib"}, monitorHostLibs(cfg, "qemu", "block"))
 	assert.Equal(t, []string{"/usr/lib"}, monitorHostLibs(cfg, "qemu", "9pfs"))
 	assert.Equal(t, []string{"/usr/lib", "/lib"}, monitorHostLibs(cfg, "qemu", "virtiofs"))
+	assert.Equal(t, []string{"/usr/lib", "/lib"}, monitorHostLibs(cfg, "qemu", rootfsOverlayBlock))
 	assert.Empty(t, qemuLibsArray[1], "the libraries of the configuration were modified")
 	assert.Nil(t, monitorHostLibs(cfg, "hvt", "block"))
 }

@@ -30,6 +30,10 @@ import (
 	"github.com/urunc-dev/urunc/pkg/unikontainers/unikernels"
 )
 
+// rootfsOverlayBlock is the rootfs type of an overlay root on two disks, a
+// read-only lower built from the image and a writable upper.
+const rootfsOverlayBlock = "overlay-block"
+
 // TODO: Find and set the correct size for the tmpfs in the host
 const tmpfsSizeForNoRootfs = "65536k"
 
@@ -40,6 +44,13 @@ type rootfsBuilder interface {
 	getBlockDevs() ([]types.BlockDevParams, error)
 	getSharedDirs() (types.SharedfsParams, error)
 	preStartCmd() []string
+}
+
+// guestExtras is a rootfsBuilder that gives the guest more virtio-fs exports
+// than the rootfs one, and files in its initrd: the overlay-block root.
+type guestExtras interface {
+	virtiofsExports() ([]types.VirtiofsExport, [][]string)
+	initrdFiles() []types.InitrdFile
 }
 
 // tmpfsMount creates a mount for a tmpfs in the form of "/tmp" at target
@@ -257,15 +268,28 @@ func ChooseRootfs(bundle, specRoot string, annot map[string]string, cfg *UruncCo
 		return switchMonRootfs(result, bundleDir), nil
 	}
 
+	// An overlay-block root is asked for by name, so it is used or the
+	// container fails, with no fallback to another rootfs.
+	if annot[annotRootfsMode] == RootfsModeOverlayBlock {
+		result, err = selector.overlayBlock()
+		if err != nil {
+			return types.RootfsParams{}, err
+		}
+		return switchMonRootfs(result, bundleDir), nil
+	}
+
 	// Priority 3 & 4: Container rootfs (block or shared-fs)
 	result, ok = selector.tryContainerRootfs()
 	if ok {
 		return switchMonRootfs(result, bundleDir), nil
 	}
+
 	if selector.shouldMountContainerRootfs() {
 		return types.RootfsParams{}, fmt.Errorf("can not use the container rootfs as the sandbox's guest rootfs through block or shared-fs")
 	}
+
 	uniklog.Info("no rootfs configured for guest")
+
 	result = newRootfsResult("", "", selector.cntrRootfs)
 	return switchMonRootfs(result, bundleDir), nil
 }
@@ -333,6 +357,27 @@ func (rs *rootfsSelector) tryContainerBlockRootfs() (types.RootfsParams, bool) {
 	// kernel command line for the boot initrd to mount /dev/vda.
 	result.FsType = rootFsDevice.FsType
 	return result, true
+}
+
+// overlayBlock selects the overlay-block root of a generic container boot.
+// Its disks are built from the container rootfs, the overlayfs snapshot
+// mounted at cntrRootfs, by the rootfs builder.
+func (rs *rootfsSelector) overlayBlock() (types.RootfsParams, error) {
+	if !rs.hasContainerBoot() || !rs.shouldMountContainerRootfs() {
+		return types.RootfsParams{}, fmt.Errorf("%s=%s needs a generic container boot that mounts the container rootfs",
+			annotRootfsMode, RootfsModeOverlayBlock)
+	}
+	if !rs.unikernel.SupportsBlock() || !rs.unikernel.SupportsFS("ext4") {
+		return types.RootfsParams{}, fmt.Errorf("%s=%s needs a guest that mounts an ext4 disk",
+			annotRootfsMode, RootfsModeOverlayBlock)
+	}
+	// The guest writes the upper disk, which outlives the boot.
+	if err := hypervisors.CheckRawDiskType(rs.vmm); err != nil {
+		return types.RootfsParams{}, fmt.Errorf("%s=%s: %w", annotRootfsMode, RootfsModeOverlayBlock, err)
+	}
+	result := newRootfsResult(rootfsOverlayBlock, "", rs.cntrRootfs)
+	result.FsType = "ext4"
+	return result, nil
 }
 
 // tryVirtiofs checks if virtiofs can be used

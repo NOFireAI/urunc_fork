@@ -87,6 +87,7 @@ const NetGatewaySocketPath = "/urunc-net/gateway.sock"
 var HostAnnotations = []string{
 	"com.urunc.unikernel.bootKernel",
 	"com.urunc.unikernel.bootInitrd",
+	"com.urunc.unikernel.rootfsMode",
 	"com.urunc.unikernel.vAccel",
 	"com.urunc.unikernel.RPCAddress",
 	"com.urunc.unikernel.netSocket",

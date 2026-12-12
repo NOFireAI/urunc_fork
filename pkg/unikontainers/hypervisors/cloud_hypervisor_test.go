@@ -132,6 +132,56 @@ func TestCloudHypervisorBuildExecCmd(t *testing.T) {
 			},
 			mustContain: []string{"--disk path=/tmp/rootfs.img,image_type=raw"},
 		},
+		{
+			name: "exact block arguments pass through untouched",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       testCommand,
+			},
+			unikernel: &fakeUnikernel{
+				blockCli: []types.MonitorBlockArgs{
+					{ExactArgs: []string{"--disk", "path=/tmp/custom.img,readonly=on"}},
+				},
+			},
+			mustContain:    []string{"--disk path=/tmp/custom.img,readonly=on"},
+			mustNotContain: []string{"image_type"},
+		},
+		{
+			name: "a read-only disk and a serial reach the --disk spec",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       testCommand,
+			},
+			unikernel: &fakeUnikernel{
+				blockCli: []types.MonitorBlockArgs{
+					{ID: "disk0", Path: "/disks/lower.ext4", Serial: "disk0", ReadOnly: true},
+					{ID: "disk1", Path: "/disks/upper.ext4", Serial: "disk1"},
+				},
+			},
+			mustContain: []string{
+				"--disk path=/disks/lower.ext4,id=disk0,readonly=on,serial=disk0,image_type=raw",
+				"--disk path=/disks/upper.ext4,id=disk1,serial=disk1,image_type=raw",
+			},
+		},
+		{
+			name: "virtio-fs exports share the guest memory and get one --fs each",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       testCommand,
+				MemSizeB:      512 * 1000 * 1000,
+				VirtiofsExports: []types.VirtiofsExport{
+					{Tag: "share0", Socket: "/tmp/vfs-share0.sock"},
+					{Tag: "share1", Socket: "/tmp/vfs-share1.sock"},
+				},
+			},
+			unikernel: &fakeUnikernel{},
+			mustContain: []string{
+				"--memory size=512M,shared=on",
+				"--fs tag=share0,socket=/tmp/vfs-share0.sock",
+				"--fs tag=share1,socket=/tmp/vfs-share1.sock",
+			},
+			mustNotContain: []string{"tag=fs0"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -154,6 +204,21 @@ func TestCloudHypervisorBuildExecCmd(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCloudHypervisorBuildExecCmdRefuses(t *testing.T) {
+	t.Parallel()
+
+	ch := &CloudHypervisor{binary: CloudHypervisorBinary, binaryPath: testCHBinary}
+	_, err := ch.BuildExecCmd(types.ExecArgs{UnikernelPath: testKernelPath},
+		&fakeUnikernel{blockCli: []types.MonitorBlockArgs{{Path: "/disks/a,b.img"}}})
+	assert.ErrorContains(t, err, "comma")
+
+	_, err = ch.BuildExecCmd(types.ExecArgs{
+		UnikernelPath:   testKernelPath,
+		VirtiofsExports: []types.VirtiofsExport{{Tag: "share0", Socket: "/tmp/s.sock,cache=always"}},
+	}, &fakeUnikernel{})
+	assert.Error(t, err)
 }
 
 // The monitor runs as the container's user, and setting a tap's MTU needs
@@ -219,9 +284,11 @@ func serveUnixHTTP(t *testing.T, handler http.HandlerFunc) string {
 	t.Cleanup(srv.Close)
 	return sock
 }
+
 func TestCloudHypervisorPressPowerButton(t *testing.T) {
 	t.Parallel()
 	ch := &CloudHypervisor{binary: CloudHypervisorBinary, binaryPath: testCHBinary}
+
 	t.Run("presses the power button", func(t *testing.T) {
 		t.Parallel()
 		var method, path string
@@ -233,6 +300,7 @@ func TestCloudHypervisorPressPowerButton(t *testing.T) {
 		assert.Equal(t, http.MethodPut, method)
 		assert.Equal(t, "/api/v1/vm.power-button", path)
 	})
+
 	t.Run("reports an API error", func(t *testing.T) {
 		t.Parallel()
 		sock := serveUnixHTTP(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -242,14 +310,17 @@ func TestCloudHypervisorPressPowerButton(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "500")
 	})
+
 	t.Run("reports a missing socket", func(t *testing.T) {
 		t.Parallel()
 		require.Error(t, ch.pressPowerButton(filepath.Join(t.TempDir(), "none.sock")))
 	})
 }
+
 func TestCloudHypervisorSignal(t *testing.T) {
 	t.Parallel()
 	ch := &CloudHypervisor{binary: CloudHypervisorBinary, binaryPath: testCHBinary}
+
 	tests := []struct {
 		name       string
 		signal     unix.Signal
@@ -264,6 +335,7 @@ func TestCloudHypervisorSignal(t *testing.T) {
 		{name: "SIGTERM without a socket signals", signal: unix.SIGTERM, wantSignal: true},
 		{name: "SIGKILL never uses the API", signal: unix.SIGKILL, withSocket: true, apiStatus: http.StatusNoContent, wantSignal: true},
 	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -281,6 +353,7 @@ func TestCloudHypervisorSignal(t *testing.T) {
 				_ = mon.Process.Kill()
 				_ = mon.Wait()
 			})
+
 			require.NoError(t, ch.Signal(mon.Process.Pid, tt.signal, ctrlSock))
 			assert.Equal(t, tt.wantPress, presses.Load() == 1)
 			if !tt.wantSignal {
@@ -349,7 +422,7 @@ func TestCloudHypervisorVersion(t *testing.T) {
 func TestCloudHypervisorImageTypeByVersion(t *testing.T) {
 	dir := t.TempDir()
 	disks := &fakeUnikernel{blockCli: []types.MonitorBlockArgs{
-		{ID: "disk0", Path: "/disks/lower.ext4"},
+		{ID: "disk0", Path: "/disks/lower.ext4", ReadOnly: true},
 		{ID: "disk1", Path: "/disks/upper.ext4"},
 	}}
 	cases := []struct {
@@ -368,10 +441,10 @@ func TestCloudHypervisorImageTypeByVersion(t *testing.T) {
 		require.NoError(t, err, tc.name)
 		joined := strings.Join(out, " ")
 		if tc.imageType {
-			assert.Contains(t, joined, "--disk path=/disks/lower.ext4,id=disk0,image_type=raw", tc.name)
+			assert.Contains(t, joined, "--disk path=/disks/lower.ext4,id=disk0,readonly=on,image_type=raw", tc.name)
 			assert.Contains(t, joined, "--disk path=/disks/upper.ext4,id=disk1,image_type=raw", tc.name)
 		} else {
-			assert.Contains(t, joined, "--disk path=/disks/lower.ext4,id=disk0", tc.name)
+			assert.Contains(t, joined, "--disk path=/disks/lower.ext4,id=disk0,readonly=on", tc.name)
 			assert.Contains(t, joined, "--disk path=/disks/upper.ext4,id=disk1", tc.name)
 			assert.NotContains(t, joined, "image_type", tc.name)
 		}

@@ -159,3 +159,79 @@ func TestLinuxBuildUrunitConfigEmpty(t *testing.T) {
 	expected := "UES\nUEE\nUCS\nUID:0\nGID:0\nWD:/\nUCE\nUBS\nUBE\n"
 	assert.Equal(t, expected, mustConfig(t, l.buildUrunitConfig))
 }
+
+// urunit finds a block volume by the serial its ID names, so hvi and Cloud
+// Hypervisor get the ID as the serial. The rootfs disk is /dev/vda and gets
+// none, which keeps hvi's plain --disk form for it.
+func TestLinuxMonitorBlockCliSerials(t *testing.T) {
+	t.Parallel()
+
+	blk := []types.BlockDevParams{
+		{ID: "rootfs", Source: "/dev/dm-3"},
+		{ID: "data", Source: "/dev/dm-4"},
+		{ID: "disk0", Source: "/disks/lower.ext4", ReadOnly: true},
+	}
+	for _, monitor := range []string{"hvi", "cloud-hypervisor"} {
+		l := &Linux{Monitor: monitor, Blk: blk}
+		assert.Equal(t, []types.MonitorBlockArgs{
+			{ID: "rootfs", Path: "/dev/dm-3"},
+			{ID: "data", Path: "/dev/dm-4", Serial: "data"},
+			{ID: "disk0", Path: "/disks/lower.ext4", Serial: "disk0", ReadOnly: true},
+		}, l.MonitorBlockCli(), monitor)
+	}
+
+	l := &Linux{Monitor: "qemu", Blk: blk[2:]}
+	assert.Equal(t, []types.MonitorBlockArgs{{ExactArgs: []string{
+		"-device", "virtio-blk-pci,serial=disk0,drive=disk0",
+		"-drive", "format=raw,if=none,id=disk0,file=/disks/lower.ext4,readonly=on",
+	}}}, l.MonitorBlockCli())
+}
+
+// An overlay-block root is named by the initrd files, so the command line
+// has no root=, which /init would refuse next to them.
+func TestLinuxCommandStringOverlayBlock(t *testing.T) {
+	t.Parallel()
+
+	l := &Linux{
+		App:           containerBootInit,
+		Command:       "/bin/sh",
+		Monitor:       "hvi",
+		RootFsType:    "overlay-block",
+		RootFsFsType:  "ext4",
+		InitrdConf:    true,
+		ContainerBoot: true,
+	}
+	cmd, err := l.CommandString()
+	assert.NoError(t, err)
+	assert.NotContains(t, cmd, "root=")
+	assert.NotContains(t, cmd, "rootfstype=")
+	assert.Contains(t, cmd, "rdinit=/init -- /bin/sh")
+}
+
+// urunit mounts the block volumes the configuration lists. The disks of an
+// overlay-block root have no mount point and are the guest init's.
+func TestLinuxBuildUrunitConfigSkipsLayerDisks(t *testing.T) {
+	t.Parallel()
+
+	conf, err := renderUrunitConfig(urunitNULRecords, nil, types.ProcessConfig{}, nil, []types.BlockDevParams{
+		{ID: "disk0", Source: "/urunc-disks/rootfs-lower.ext4", ReadOnly: true},
+		{ID: "disk1", Source: "/urunc-disks/rootfs-upper.ext4"},
+		{ID: "data", Source: "/dev/dm-4", MountPoint: "/data"},
+	}, "hvi")
+	require.NoError(t, err)
+	assert.NotContains(t, conf, "disk0")
+	assert.NotContains(t, conf, "disk1")
+	assert.Contains(t, conf, "ID:data\x00MP:/data\x00")
+}
+
+func TestInitrdFileNameOK(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"/urunc-rootfs-lower", "/urunc-mounts", "/urunc-resolv.conf"} {
+		assert.True(t, initrdFileNameOK(name), name)
+	}
+	for _, name := range []string{"/init", "/urunit", "/urunit.conf", "/urunc-", "urunc-mounts",
+		"/urunc-x/../init", "/run/urunc-x", "/urunc-a\x00b"} {
+		assert.False(t, initrdFileNameOK(name), "%q", name)
+	}
+}

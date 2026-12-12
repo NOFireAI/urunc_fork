@@ -72,6 +72,11 @@ type monitorResources struct {
 	// StagedMounts holds the destination and the propagation options of
 	// each staged mount, in order.
 	StagedMounts []StagedMount `json:"stagedMounts,omitempty"`
+	// PreStartCmds are more daemons to start before the monitor, one per
+	// entry in VirtiofsExports.
+	PreStartCmds    [][]string             `json:"preStartCmds,omitempty"`
+	VirtiofsExports []types.VirtiofsExport `json:"virtiofsExports,omitempty"`
+	InitrdFiles     []types.InitrdFile     `json:"initrdFiles,omitempty"`
 	// GatewayNet is the network of a guest on a user-mode network gateway,
 	// nil for any other. Its socket is one of HostFiles.
 	GatewayNet *types.NetDevParams `json:"gatewayNet,omitempty"`

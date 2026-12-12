@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 	"golang.org/x/sys/unix"
@@ -151,6 +152,9 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 		if blockArg.ID != "" && blockArg.Path != "" {
 			devArg := fmt.Sprintf("virtio-blk-pci,serial=%s,drive=%s,scsi=off", blockArg.ID, blockArg.ID)
 			drvArg := fmt.Sprintf("format=raw,if=none,id=%s,file=%s", blockArg.ID, blockArg.Path)
+			if blockArg.ReadOnly {
+				drvArg += ",readonly=on"
+			}
 			exArgs = append(exArgs, "-device", devArg, "-drive", drvArg)
 		} else if len(blockArg.ExactArgs) > 0 {
 			exArgs = append(exArgs, blockArg.ExactArgs...)
@@ -161,9 +165,9 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 		exArgs = append(exArgs, "-initrd", args.InitrdPath)
 	}
 
-	// A vhost-user daemon maps the guest memory, so the rootfs share needs it in
-	// a shared file.
-	if args.Sharedfs.Type == "virtiofs" {
+	// A vhost-user daemon maps the guest memory, so the rootfs share and every
+	// virtio-fs export need it in a shared file.
+	if args.Sharedfs.Type == "virtiofs" || len(args.VirtiofsExports) > 0 {
 		objArg := fmt.Sprintf("memory-backend-file,id=mem,size=%sM,mem-path=/tmp,share=on", qemuMem)
 		exArgs = append(exArgs, "-object", objArg, "-numa", "node,memdev=mem")
 	}
@@ -180,6 +184,16 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 		)
 	default:
 		// Nothing to add
+	}
+	for i, e := range args.VirtiofsExports {
+		if e.Tag == "" || e.Socket == "" || strings.ContainsAny(e.Tag+e.Socket, ",=") {
+			return nil, fmt.Errorf("qemu: virtio-fs export %+v needs a tag and a socket with no comma or =", e)
+		}
+		chardev := "charfs" + strconv.Itoa(i)
+		exArgs = append(exArgs,
+			"-chardev", "socket,id="+chardev+",path="+e.Socket,
+			"-device", "vhost-user-fs-pci,queue-size=1024,chardev="+chardev+",tag="+e.Tag,
+		)
 	}
 
 	extraMonArgs := ukernel.MonitorCli()

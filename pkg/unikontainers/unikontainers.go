@@ -364,12 +364,22 @@ func monitorResolvConfMount(vmm types.VMM, cntrMounts []specs.Mount) (specs.Moun
 	return m, true
 }
 
+// newNetworkManager builds the network manager SetupNet uses. Tests replace
+// it with a fake.
+var newNetworkManager = network.NewNetworkManager
+
 // SetupNet gives the guest its network. A monitor on a tap gets one created in
 // the current network namespace, owned by uid and gid, with the traffic of the
 // container's interface redirected to it. Any other monitor opens the guest's
 // sockets in that namespace itself, so the interface is left as it is and only
 // described, for the monitor to know whether the container has a network at
 // all: one started with none gets empty parameters.
+//
+// Two setup failures boot the guest without a network device, with empty
+// parameters: a namespace with no container interface (ctr), and one whose
+// network another guest already has (a second urunc container in a pod). Any
+// other failure fails the container, rather than boot a guest that silently
+// lacks the network its container was given.
 func SetupNet(tuntap bool, networkType string, uid, gid uint32) (types.NetDevParams, error) {
 	netArgs := types.NetDevParams{}
 	if !tuntap {
@@ -390,20 +400,26 @@ func SetupNet(tuntap bool, networkType string, uid, gid uint32) (types.NetDevPar
 	}
 
 	uniklog.WithField("network type", networkType).Debug("Retrieved network type")
-	netManager, err := network.NewNetworkManager(networkType)
+	netManager, err := newNetworkManager(networkType)
 	if err != nil {
 		return netArgs, fmt.Errorf("failed to create network manager for %s type: %v", networkType, err)
 	}
 
 	networkInfo, err := netManager.NetworkSetup(uid, gid)
 	if err != nil {
-		// TODO: Handle this case better. We do not need to show an error
-		// since there was no network in the container. Therefore, we
-		// need better error handling and specifically check if the container
-		// did not have any network.
-		uniklog.Errorf("Failed to setup network :%v. Possibly due to ctr", err)
+		if errors.Is(err, network.ErrNoContainerIface) {
+			// ctr and similar runtimes give the container no interface.
+			uniklog.WithError(err).Info("no network interface in the container's network namespace, the guest boots without a network device")
+			return netArgs, nil
+		}
+		if errors.Is(err, network.ErrNetnsInUse) {
+			uniklog.WithError(err).Warn("another guest has the network of the container's network namespace, the guest boots without a network device")
+			return netArgs, nil
+		}
+		return netArgs, fmt.Errorf("network setup (%s) failed: %w", networkType, err)
 	}
-	// if network info is nil, we didn't find eth0, so we are running with ctr
+	// The no-interface case (ctr) returned above, so a nil error comes with
+	// network info.
 	if networkInfo != nil {
 		netArgs.TapDev = networkInfo.TapDevice
 		netArgs.IP = networkInfo.EthDevice.IP
@@ -974,6 +990,13 @@ func (u *Unikontainer) Exec(metrics m.Writer) (retErr error) {
 	}
 	metrics.Capture(m.TS16)
 	withTUNTAP := netArgs.TapDev != ""
+	// Delete removes the tap only for the container that made it. One that
+	// booted without a network shares the namespace with the guest that has it.
+	if withTUNTAP {
+		if err = markNetOwner(u.BaseDir); err != nil {
+			return fmt.Errorf("failed to record the network owner: %w", err)
+		}
+	}
 	// SetupNet does not resolve DNS; carry the server resolved at spec build.
 	netArgs.DNSServer = ms.DNSServer
 	unikernelParams.Net = netArgs
@@ -1209,6 +1232,13 @@ func execMonitor(metrics m.Writer, vmm types.VMM, execArgs types.ExecArgs, execC
 	if err != nil {
 		uniklog.WithError(err).Error("failed to perform pre-exec setup")
 		return err
+	}
+	// The monitor keeps the network namespace claimed while it runs, so the
+	// setup of another container there does not take its tap. Without the
+	// claim, only the tap's carrier marks it as in use, from the moment the
+	// monitor attaches.
+	if err = network.InheritNetnsClaim(); err != nil {
+		uniklog.WithError(err).Warn("the monitor does not hold the network namespace claim")
 	}
 
 	// Execute the VMM using the command we built earlier.
@@ -1560,7 +1590,9 @@ func (u *Unikontainer) Delete(force bool) error {
 
 	// In Kubernetes the pod's network namespace outlives the container, and
 	// so does the tap device of the monitor. Remove it, so a container
-	// restarted in the same pod can set up its network.
+	// restarted in the same pod can set up its network. Only the container
+	// that made the tap removes it, and only while no other guest holds the
+	// namespace.
 	err := u.cleanupNetwork()
 	if err != nil {
 		if !force {
@@ -1599,7 +1631,8 @@ func (u *Unikontainer) Delete(force bool) error {
 // joins by path can outlive the monitor and that is why we join the network
 // namespace only if a path was specified. If we had to create the network
 // namespace, then it will get removed when the monitor process exits (along
-// with the tap devices).
+// with the tap devices). A container that made no tap (see markNetOwner)
+// leaves the namespace alone.
 // This function should be called only from a locked thread
 // (i.e. runtime. LockOSThread())
 func (u *Unikontainer) cleanupNetwork() error {
@@ -1623,12 +1656,19 @@ func (u *Unikontainer) cleanupNetwork() error {
 	if err != nil {
 		return err
 	}
+	if !ownsNet(u.BaseDir) {
+		// The guest booted without a network, or without a tap of urunc's.
+		// Any tap in the namespace belongs to another container.
+		uniklog.Debugf("container %s made no tap, leaving the network namespace %s alone", u.State.ID, netNsPath)
+		return nil
+	}
 
 	return removeTapsInNetNs(netNsPath)
 }
 
 // removeTapsInNetNs cleans up the tap devices in the network namespace
-// defined by the path of the respective argument.
+// defined by the path of the respective argument, unless another guest holds
+// the namespace (see network.CleanupUnclaimedUruncTaps).
 // This function should be called only from a locked thread
 // (i.e. runtime. LockOSThread())
 func removeTapsInNetNs(netNsPath string) error {
@@ -1653,7 +1693,7 @@ func removeTapsInNetNs(netNsPath string) error {
 		return fmt.Errorf("error joining namespace: %w", err)
 	}
 
-	retErr := network.CleanupAllUruncTaps()
+	retErr := network.CleanupUnclaimedUruncTaps()
 	err = unix.Setns(origFd, unix.CLONE_NEWNET)
 	if err != nil {
 		retErr = errors.Join(retErr, fmt.Errorf("error returning to the original network namespace: %w", err))

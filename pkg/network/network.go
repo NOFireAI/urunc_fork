@@ -31,16 +31,52 @@ const (
 	DefaultTap = "tapX_urunc"
 )
 
+// netlinkHandle is the part of *netlink.Handle that interface discovery
+// uses. It exists so tests can hand discovery a fake instead of a socket.
+type netlinkHandle interface {
+	LinkList() ([]netlink.Link, error)
+	AddrList(link netlink.Link, family int) ([]netlink.Addr, error)
+	RouteList(link netlink.Link, family int) ([]netlink.Route, error)
+	Close()
+}
+
+// newNetlinkHandle opens a netlink handle for the given socket families.
+// Tests replace it to record the families and return a fake.
+var newNetlinkHandle = func(nlFamilies ...int) (netlinkHandle, error) {
+	h, err := netlink.NewHandle(nlFamilies...)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+// netInterfacesFn is the seam the setup tests replace.
+var netInterfacesFn = net.Interfaces
+
+// uruncTapRe matches the names of the taps urunc makes (DefaultTap).
+var uruncTapRe = regexp.MustCompile(`^tap\d+_urunc$`)
+
 var netlog = logrus.WithField("subsystem", "network")
 
-// ErrNoContainerIface reports a network namespace with no usable interface,
-// as in a container started with no network.
+// ErrNoContainerIface is returned when the network namespace has no
+// non-loopback interface with an address and a default route. A caller may
+// tolerate it: the container was started without a network (ctr, for
+// instance), so the guest boots without a network device.
 var ErrNoContainerIface = errors.New("no suitable network interface found in namespace")
+
+// ErrNetnsInUse is returned when another guest already has the network of the
+// namespace: its setup or monitor holds the namespace's claim, or its monitor
+// is attached to a tap there. Only one guest per namespace gets a network
+// (see https://github.com/urunc-dev/urunc/issues/13), so a caller may tolerate
+// it and boot the guest without a network device. Every network setup
+// failure other than this one and ErrNoContainerIface is a different error.
+var ErrNetnsInUse = errors.New("unsupported operation: can't spawn multiple unikernels in the same network namespace")
 
 type UnikernelNetworkInfo struct {
 	TapDevice string
 	EthDevice Interface
 }
+
 type Manager interface {
 	NetworkSetup(uid uint32, gid uint32) (*UnikernelNetworkInfo, error)
 }
@@ -67,7 +103,7 @@ func NewNetworkManager(networkType string) (Manager, error) {
 }
 
 func getTapIndex() (int, error) {
-	ifaces, err := net.Interfaces()
+	ifaces, err := netInterfacesFn()
 	if err != nil {
 		return 0, err
 	}
@@ -105,6 +141,14 @@ func createTapDevice(name string, mtu int, ownerUID, ownerGID uint32) (netlink.L
 		return nil, fmt.Errorf("failed to create tap device: %w", err)
 	}
 
+	// The tap exists from here on, so a failure removes it again.
+	fail := func(err error) (netlink.Link, error) {
+		if delErr := deleteTapDevice(tapLink); delErr != nil {
+			netlog.Warnf("failed to remove tap %s after a failed setup: %v", name, delErr)
+		}
+		return nil, err
+	}
+
 	// LinkAdd opened the tap device's fd and set TUNSETPERSIST, so the
 	// interface survives independently of any open fd. Nothing after the
 	// owner/group ioctl calls uses the fd (the remaining setup goes through
@@ -119,7 +163,7 @@ func createTapDevice(name string, mtu int, ownerUID, ownerGID uint32) (netlink.L
 			if closeErr := tapFd.Close(); closeErr != nil {
 				netlog.Warnf("failed to close tap %s fd after owner ioctl error: %v", name, closeErr)
 			}
-			return nil, fmt.Errorf("failed to set tap %s owner to uid %d: %w", name, ownerUID, err)
+			return fail(fmt.Errorf("failed to set tap %s owner to uid %d: %w", name, ownerUID, err))
 		}
 
 		err = unix.IoctlSetInt(int(tapFd.Fd()), unix.TUNSETGROUP, int(ownerGID))
@@ -127,18 +171,18 @@ func createTapDevice(name string, mtu int, ownerUID, ownerGID uint32) (netlink.L
 			if closeErr := tapFd.Close(); closeErr != nil {
 				netlog.Warnf("failed to close tap %s fd after group ioctl error: %v", name, closeErr)
 			}
-			return nil, fmt.Errorf("failed to set tap %s group to gid %d: %w", name, ownerGID, err)
+			return fail(fmt.Errorf("failed to set tap %s group to gid %d: %w", name, ownerGID, err))
 		}
 
 		err = tapFd.Close()
 		if err != nil {
-			return nil, fmt.Errorf("failed to close the fd of tap %s: %w", name, err)
+			return fail(fmt.Errorf("failed to close the fd of tap %s: %w", name, err))
 		}
 	}
 
 	err = netlink.LinkSetMTU(tapLink, mtu)
 	if err != nil {
-		return nil, fmt.Errorf("failed to set tap device MTU to %d: %w", mtu, err)
+		return fail(fmt.Errorf("failed to set tap device MTU to %d: %w", mtu, err))
 	}
 
 	return tapLink, nil
@@ -207,45 +251,34 @@ func addIngressQdisc(link netlink.Link) error {
 	return netlink.QdiscAdd((ingress))
 }
 
-func addRedirectFilter(source netlink.Link, target netlink.Link) error {
-	return netlink.FilterAdd(&netlink.U32{
-		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: source.Attrs().Index,
-			Parent:    netlink.MakeHandle(0xffff, 0),
-			Protocol:  unix.ETH_P_ALL,
-		},
-		Actions: []netlink.Action{
-			&netlink.MirredAction{
-				ActionAttrs: netlink.ActionAttrs{
-					Action: netlink.TC_ACT_STOLEN,
-				},
-				MirredAction: netlink.TCA_EGRESS_REDIR,
-				Ifindex:      target.Attrs().Index,
-			},
-		},
-	})
-}
-
 func networkSetup(tapName string, ipAddress string, redirectLink netlink.Link, addTCRules bool, uid uint32, gid uint32) (netlink.Link, error) {
 	netlog.Debugf("starting for tapName=%s ipAddress=%s redirectLink=%s addTCRules=%v",
 		tapName, ipAddress, redirectLink.Attrs().Name, addTCRules)
 	// Create TAP
 	netlog.Debugf("creating tap device %s (mtu=%d)", tapName, redirectLink.Attrs().MTU)
-	newTapDevice, err := createTapDevice(tapName, redirectLink.Attrs().MTU, uid, gid)
+	newTapDevice, err := createTapDeviceFn(tapName, redirectLink.Attrs().MTU, uid, gid)
 	if err != nil {
 		return nil, fmt.Errorf("createTapDevice(%s) failed: %w", tapName, err)
 	}
 	netlog.Debugf("created tap device %s (index=%d)", newTapDevice.Attrs().Name, newTapDevice.Attrs().Index)
 
+	// ethQdiscAdded records whether this setup added the ingress qdisc on
+	// redirectLink, so a rollback removes it only then.
+	ethQdiscAdded := false
+	fail := func(err error) (netlink.Link, error) {
+		rollbackTap(newTapDevice, redirectLink, ethQdiscAdded)
+		return nil, err
+	}
+
 	// Bring TAP up before qdisc
-	if err = netlink.LinkSetUp(newTapDevice); err != nil {
-		return nil, fmt.Errorf("LinkSetUp(%s) failed: %w", newTapDevice.Attrs().Name, err)
+	if err = linkSetUpFn(newTapDevice); err != nil {
+		return fail(fmt.Errorf("LinkSetUp(%s) failed: %w", newTapDevice.Attrs().Name, err))
 	}
 	netlog.Debugf("TAP %s is UP", newTapDevice.Attrs().Name)
 
 	// Bring redirectLink (eth0) up before using it in filters
-	if err = netlink.LinkSetUp(redirectLink); err != nil {
-		return nil, fmt.Errorf("LinkSetUp(%s) failed: %w", redirectLink.Attrs().Name, err)
+	if err = linkSetUpFn(redirectLink); err != nil {
+		return fail(fmt.Errorf("LinkSetUp(%s) failed: %w", redirectLink.Attrs().Name, err))
 	}
 	netlog.Debugf("redirectLink %s is UP", redirectLink.Attrs().Name)
 
@@ -253,21 +286,17 @@ func networkSetup(tapName string, ipAddress string, redirectLink netlink.Link, a
 	if addTCRules {
 		netlog.Debug("adding tc ingress qdisc + redirect filters")
 
-		if err = addIngressQdisc(newTapDevice); err != nil {
-			return nil, fmt.Errorf("addIngressQdisc(tap=%s) failed: %w",
-				newTapDevice.Attrs().Name, err)
+		if err = addIngressQdiscFn(newTapDevice); err != nil {
+			return fail(fmt.Errorf("addIngressQdisc(tap=%s) failed: %w",
+				newTapDevice.Attrs().Name, err))
 		}
-		if err = addIngressQdisc(redirectLink); err != nil {
-			return nil, fmt.Errorf("addIngressQdisc(redirect=%s) failed: %w",
-				redirectLink.Attrs().Name, err)
+		if err = addIngressQdiscFn(redirectLink); err != nil {
+			return fail(fmt.Errorf("addIngressQdisc(redirect=%s) failed: %w",
+				redirectLink.Attrs().Name, err))
 		}
-		if err = addRedirectFilter(newTapDevice, redirectLink); err != nil {
-			return nil, fmt.Errorf("addRedirectFilter(%s->%s) failed: %w",
-				newTapDevice.Attrs().Name, redirectLink.Attrs().Name, err)
-		}
-		if err = addRedirectFilter(redirectLink, newTapDevice); err != nil {
-			return nil, fmt.Errorf("addRedirectFilter(%s->%s) failed: %w",
-				redirectLink.Attrs().Name, newTapDevice.Attrs().Name, err)
+		ethQdiscAdded = true
+		if _, err = addRedirectFilters(newTapDevice, redirectLink, redirectClassifiers); err != nil {
+			return fail(err)
 		}
 	}
 
@@ -276,11 +305,11 @@ func networkSetup(tapName string, ipAddress string, redirectLink netlink.Link, a
 		netlog.Debugf("assigning IP %s to %s", ipAddress, newTapDevice.Attrs().Name)
 		ipn, err := netlink.ParseAddr(ipAddress)
 		if err != nil {
-			return nil, fmt.Errorf("ParseAddr(%s) failed: %w", ipAddress, err)
+			return fail(fmt.Errorf("ParseAddr(%s) failed: %w", ipAddress, err))
 		}
-		if err = netlink.AddrReplace(newTapDevice, ipn); err != nil {
-			return nil, fmt.Errorf("AddrReplace(%s, %s) failed: %w",
-				newTapDevice.Attrs().Name, ipAddress, err)
+		if err = addrReplaceFn(newTapDevice, ipn); err != nil {
+			return fail(fmt.Errorf("AddrReplace(%s, %s) failed: %w",
+				newTapDevice.Attrs().Name, ipAddress, err))
 		}
 	}
 
@@ -288,12 +317,42 @@ func networkSetup(tapName string, ipAddress string, redirectLink netlink.Link, a
 	return newTapDevice, nil
 }
 
+// CleanupAllUruncTaps removes every tapN_urunc device in the current network
+// namespace. This is the blanket cleanup of the stop path. For each tap it
+// deletes every filter at HANDLE_ROOT and the ingress qdisc on both the tap
+// and the container interface, and then the tap itself. rollbackTap is
+// different: it undoes only what a failed setup created. When the namespace
+// has no container interface, only the tap side is cleaned.
 func CleanupAllUruncTaps() error {
-	netlog.Debug("net cleanup called")
+	return cleanupUruncTaps(false)
+}
 
-	handle, err := netlink.NewHandle()
+// ReclaimStaleUruncTaps removes the urunc tap devices in the current network
+// namespace that no monitor holds open, with the tc state that redirects the
+// container interface to them. The caller holds the namespace's claim (see
+// claimNetns), so no other guest's setup is between creating its tap and
+// attaching its monitor, and a monitor that exited has released its claim.
+// A tap keeps its carrier while a monitor has it attached, which still marks
+// a tap in use by a monitor that does not hold the claim. A tap with neither
+// belongs to a monitor that has exited: a container restarted in the same
+// pod meets its predecessor's tap this way when that container's monitor
+// exited on its own.
+func ReclaimStaleUruncTaps() error {
+	return cleanupUruncTaps(true)
+}
+
+// tapInUse reports whether a monitor holds the tap device open: the kernel
+// raises the carrier of a tap while a queue is attached to it.
+func tapInUse(link netlink.Link) bool {
+	return link.Attrs().RawFlags&unix.IFF_LOWER_UP != 0
+}
+
+func cleanupUruncTaps(staleOnly bool) error {
+	netlog.Debugf("net cleanup called (stale only: %v)", staleOnly)
+
+	handle, err := newNetlinkHandle(unix.NETLINK_ROUTE)
 	if err != nil {
-		return fmt.Errorf("failed to get netlink handle: %w", err)
+		return fmt.Errorf("failed to open a netlink route handle: %w", err)
 	}
 	defer handle.Close()
 
@@ -302,29 +361,48 @@ func CleanupAllUruncTaps() error {
 		return fmt.Errorf("failed to list links: %w", err)
 	}
 
-	var retErr error
-	tapRe := regexp.MustCompile(`^tap\d+_urunc$`)
+	var taps []netlink.Link
 	for _, link := range links {
-		attrs := link.Attrs()
-		if attrs == nil {
-			continue
+		if attrs := link.Attrs(); attrs != nil && uruncTapRe.MatchString(attrs.Name) {
+			taps = append(taps, link)
 		}
-		name := attrs.Name
-		if !tapRe.MatchString(name) {
-			continue
+	}
+	// Removing a tap also removes the redirect on the container interface,
+	// which a tap still in use relies on, so leave the namespace alone while
+	// any of them is.
+	if staleOnly {
+		for _, link := range taps {
+			if tapInUse(link) {
+				netlog.Debugf("keeping the tap devices: a monitor holds %s open", link.Attrs().Name)
+				return nil
+			}
 		}
+	}
+	if len(taps) == 0 {
+		return nil
+	}
+
+	eth, err := selectContainerIface(handle, links)
+	if err != nil {
+		netlog.Debugf("no usable container interface, cleaning tap side only: %v", err)
+		eth = nil
+	}
+
+	var retErr error
+	for _, link := range taps {
+		name := link.Attrs().Name
 
 		netlog.Debugf("cleaning up tap device %s", name)
 		var devErr error
-		if err := deleteAllTCFilters(link); err != nil {
+		if err := deleteAllTCFiltersFn(link, eth); err != nil {
 			netlog.Errorf("failed to delete TC filters for %s: %v", name, err)
 			devErr = errors.Join(devErr, err)
 		}
-		if err := deleteAllQDiscs(link); err != nil {
+		if err := deleteAllQDiscsFn(link, eth); err != nil {
 			netlog.Errorf("failed to delete qdiscs for %s: %v", name, err)
 			devErr = errors.Join(devErr, err)
 		}
-		if err := deleteTapDevice(link); err != nil {
+		if err := deleteTapDeviceFn(link); err != nil {
 			netlog.Errorf("failed to delete tap %s: %v", name, err)
 			devErr = errors.Join(devErr, err)
 		}
@@ -336,6 +414,19 @@ func CleanupAllUruncTaps() error {
 
 	return retErr
 }
+
+// Seams for the setup, rollback and cleanup tests.
+var (
+	createTapDeviceFn          = createTapDevice
+	linkSetUpFn                = netlink.LinkSetUp
+	addIngressQdiscFn          = addIngressQdisc
+	addrReplaceFn              = netlink.AddrReplace
+	deleteIngressQdiscFn       = deleteIngressQdisc
+	deleteStaleRedirectQdiscFn = deleteStaleRedirectQdisc
+	deleteTapDeviceFn          = deleteTapDevice
+	deleteAllTCFiltersFn       = deleteAllTCFilters
+	deleteAllQDiscsFn          = deleteAllQDiscs
+)
 
 func deleteIngressQdisc(link netlink.Link) error {
 	qdiscs, err := netlink.QdiscList(link)
@@ -353,61 +444,158 @@ func deleteIngressQdisc(link netlink.Link) error {
 	return nil
 }
 
+// The tc state that deleteStaleRedirectQdisc reads and changes. Tests replace
+// them with a fake link's qdiscs and filters.
+var (
+	qdiscListFn   = netlink.QdiscList
+	qdiscDelFn    = netlink.QdiscDel
+	filterListFn  = netlink.FilterList
+	linkByIndexFn = netlink.LinkByIndex
+)
+
+// errForeignIngressQdisc is returned for an ingress qdisc that urunc did not
+// add, which it leaves alone.
+var errForeignIngressQdisc = errors.New("an ingress qdisc urunc did not add")
+
+// deleteStaleRedirectQdisc removes the ingress qdisc of link when it is what
+// a urunc tap that is gone left behind: a plain ingress qdisc whose filters
+// only redirect to a urunc tap, or to a device that no longer exists. Any
+// other qdisc on the ingress parent, such as a clsact qdisc or one with a bpf
+// filter that a CNI plugin installed, is left alone and errForeignIngressQdisc
+// is returned, since urunc cannot add its own redirect next to it.
+func deleteStaleRedirectQdisc(link netlink.Link) error {
+	qdiscs, err := qdiscListFn(link)
+	if err != nil {
+		return err
+	}
+	name := link.Attrs().Name
+	for _, qdisc := range qdiscs {
+		if qdisc.Attrs().Parent != netlink.HANDLE_INGRESS || qdisc.Attrs().LinkIndex != link.Attrs().Index {
+			continue
+		}
+		// HANDLE_CLSACT is HANDLE_INGRESS, so a clsact qdisc is found here
+		// too. urunc only adds plain ingress qdiscs.
+		if qdisc.Type() != "ingress" {
+			return fmt.Errorf("%w on %s: a %s qdisc", errForeignIngressQdisc, name, qdisc.Type())
+		}
+		filters, err := filterListFn(link, netlink.MakeHandle(0xffff, 0))
+		if err != nil {
+			return err
+		}
+		for _, filter := range filters {
+			stale, err := isStaleRedirect(filter)
+			if err != nil {
+				return err
+			}
+			if !stale {
+				return fmt.Errorf("%w on %s: it has a %s filter that is not a redirect to a urunc tap", errForeignIngressQdisc, name, filter.Type())
+			}
+		}
+		if err := qdiscDelFn(qdisc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// isStaleRedirect tells whether filter is one of the redirect filters urunc
+// adds (see redirectFilter), with a target that is a urunc tap or gone. Only a
+// filter whose actions are all such redirects counts, and the bare hash table
+// the kernel lists with every u32 filter. Anything else is someone else's: a
+// u32 filter with a police, a hash table with a divisor or a link, and a basic
+// filter, whose actions netlink does not decode. A stale basic redirect of
+// urunc's therefore also makes the qdisc foreign.
+func isStaleRedirect(filter netlink.Filter) (bool, error) {
+	var actions []netlink.Action
+	switch f := filter.(type) {
+	case *netlink.U32:
+		if f.Police != nil {
+			return false, nil
+		}
+		if len(f.Actions) == 0 {
+			return isBareU32HashTable(f), nil
+		}
+		actions = f.Actions
+	case *netlink.MatchAll:
+		actions = f.Actions
+	case *netlink.Flower:
+		actions = f.Actions
+	default:
+		return false, nil
+	}
+	if len(actions) == 0 {
+		return false, nil
+	}
+	for _, action := range actions {
+		mirred, ok := action.(*netlink.MirredAction)
+		if !ok || mirred.MirredAction != netlink.TCA_EGRESS_REDIR {
+			return false, nil
+		}
+		// The kernel reports ifindex 0 once the target is gone.
+		if mirred.Ifindex == 0 {
+			continue
+		}
+		target, err := linkByIndexFn(mirred.Ifindex)
+		var notFound netlink.LinkNotFoundError
+		if errors.As(err, &notFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !uruncTapRe.MatchString(target.Attrs().Name) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// isBareU32HashTable tells whether f is the root hash table the kernel lists
+// with the u32 filters of a priority: a node with no key in its handle, no
+// selector, no class, no link to another table and the divisor of a single
+// bucket, which the kernel reports as 1.
+func isBareU32HashTable(f *netlink.U32) bool {
+	const u32KeyMask = 0xfff // TC_U32_KEY
+	return f.Handle&u32KeyMask == 0 && f.Sel == nil && f.ClassId == 0 &&
+		f.Link == 0 && f.Hash == 0 && f.Divisor <= 1
+}
+
+// rollbackTap undoes what a failed network setup created, and nothing else:
+// the ingress qdisc on eth only when this setup added it (deleting it takes
+// the eth->tap filter with it and leaves anything a CNI plugin installed on
+// eth alone), then the tap, whose qdisc and filter go with the device. It is
+// best effort: failures are logged and the caller returns its original error.
+func rollbackTap(tap netlink.Link, eth netlink.Link, ethQdiscAdded bool) {
+	name := tap.Attrs().Name
+	if ethQdiscAdded && eth != nil {
+		if err := deleteIngressQdiscFn(eth); err != nil {
+			netlog.Warnf("rollback of %s after a failed network setup: %v", name, err)
+		}
+	}
+	if err := deleteTapDeviceFn(tap); err != nil {
+		netlog.Warnf("rollback of %s after a failed network setup: %v", name, err)
+	}
+}
+
 // discoverContainerIface discovers the container's network interface by
 // scanning all links in the current network namespace and returning the first
-// non-loopback link that has an IP address and a default route.
+// non-loopback link that has an IP address and a default route. It returns
+// ErrNoContainerIface when no link qualifies, and a different error when the
+// links cannot be listed.
 func discoverContainerIface() (netlink.Link, error) {
-	handle, err := netlink.NewHandle()
+	// Discovery needs only a route socket. A handle with no families also
+	// opens `XFRM` and `NETFILTER` sockets, and a kernel without one of them
+	// refuses the whole handle with "protocol not supported".
+	handle, err := newNetlinkHandle(unix.NETLINK_ROUTE)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to open a netlink route handle: %w", err)
 	}
 	defer handle.Close()
 	links, err := handle.LinkList()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to list links: %w", err)
 	}
-	for _, link := range links {
-		attrs := link.Attrs()
-		if attrs == nil {
-			netlog.Debug("skipping link with nil attributes")
-			continue
-		}
-		// skip loopback
-		if (attrs.Flags & net.FlagLoopback) != 0 {
-			netlog.Debugf("skipping loopback interface %s", attrs.Name)
-			continue
-		}
-		// must have addresses configured
-		addrs, err := handle.AddrList(link, netlink.FAMILY_ALL)
-		if err != nil {
-			netlog.Debugf("skipping interface %s: failed to list addresses: %v", attrs.Name, err)
-			continue
-		}
-		if len(addrs) == 0 {
-			netlog.Debugf("skipping interface %s: no addresses configured", attrs.Name)
-			continue
-		}
-		// look for a default route on this interface
-		routes, err := handle.RouteList(link, netlink.FAMILY_ALL)
-		if err != nil {
-			netlog.Debugf("skipping interface %s: failed to list routes: %v", attrs.Name, err)
-			continue
-		}
-		for _, r := range routes {
-			// default route: Dst == nil OR represented as 0.0.0.0/0 or ::/0
-			if r.Dst == nil {
-				return link, nil
-			}
-			if r.Dst != nil {
-				dstStr := r.Dst.String()
-				if dstStr == "0.0.0.0/0" || dstStr == "::/0" {
-					return link, nil
-				}
-			}
-		}
-		netlog.Debugf("skipping interface %s: no default route found", attrs.Name)
-	}
-	return nil, ErrNoContainerIface
+	return selectContainerIface(handle, links)
 }
 
 // ContainerIface describes the interface of the container in the current
@@ -421,39 +609,82 @@ func ContainerIface() (Interface, error) {
 	return getInterfaceInfo(link.Attrs().Name)
 }
 
-func deleteAllQDiscs(device netlink.Link) error {
-	err := deleteIngressQdisc(device)
-	if err != nil {
-		return err
+// selectContainerIface returns the first link in links that is not a
+// loopback, has an address and has a default route, asking handle for the
+// addresses and routes. It returns ErrNoContainerIface when none qualifies,
+// and a different error when a link cannot be inspected, so a netlink failure
+// is never taken for a container without an interface.
+func selectContainerIface(handle netlinkHandle, links []netlink.Link) (netlink.Link, error) {
+	for _, link := range links {
+		attrs := link.Attrs()
+		if attrs == nil {
+			netlog.Debug("skipping link with nil attributes")
+			continue
+		}
+		// skip loopback
+		if (attrs.Flags & net.FlagLoopback) != 0 {
+			netlog.Debugf("skipping loopback interface %s", attrs.Name)
+			continue
+		}
+		// must have addresses configured
+		addrs, err := handle.AddrList(link, netlink.FAMILY_ALL)
+		// A dump interrupted by a concurrent change still returns usable
+		// results.
+		if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+			return nil, fmt.Errorf("failed to list addresses of %s: %w", attrs.Name, err)
+		}
+		if len(addrs) == 0 {
+			netlog.Debugf("skipping interface %s: no addresses configured", attrs.Name)
+			continue
+		}
+		// look for a default route on this interface
+		routes, err := handle.RouteList(link, netlink.FAMILY_ALL)
+		if err != nil && !errors.Is(err, netlink.ErrDumpInterrupted) {
+			return nil, fmt.Errorf("failed to list routes of %s: %w", attrs.Name, err)
+		}
+		for _, r := range routes {
+			// default route: Dst == nil OR represented as 0.0.0.0/0 or ::/0
+			if r.Dst == nil {
+				return link, nil
+			}
+			dstStr := r.Dst.String()
+			if dstStr == "0.0.0.0/0" || dstStr == "::/0" {
+				return link, nil
+			}
+		}
+		netlog.Debugf("skipping interface %s: no default route found", attrs.Name)
 	}
-	device, err = discoverContainerIface()
-	if err != nil {
-		return err
-	}
-	err = deleteIngressQdisc(device)
-	if err != nil {
-		return err
-	}
-	return nil
+	return nil, ErrNoContainerIface
 }
 
-func deleteAllTCFilters(device netlink.Link) error {
-	var allFilters []netlink.Filter
+// deleteAllQDiscs deletes the ingress qdisc on device and, when eth is not
+// nil, on eth.
+func deleteAllQDiscs(device, eth netlink.Link) error {
+	if err := deleteIngressQdisc(device); err != nil {
+		return err
+	}
+	if eth == nil {
+		return nil
+	}
+	return deleteIngressQdisc(eth)
+}
+
+// deleteAllTCFilters deletes every filter at HANDLE_ROOT on device and, when
+// eth is not nil, on eth.
+func deleteAllTCFilters(device, eth netlink.Link) error {
 	parent := uint32(netlink.HANDLE_ROOT)
-	tapFilters, err := netlink.FilterList(device, parent)
+	allFilters, err := netlink.FilterList(device, parent)
 	if err != nil {
 		return err
 	}
-	allFilters = append(allFilters, tapFilters...)
-	device, err = discoverContainerIface()
-	if err != nil {
-		return err
+	if eth != nil {
+		var ethFilters []netlink.Filter
+		ethFilters, err = netlink.FilterList(eth, parent)
+		if err != nil {
+			return err
+		}
+		allFilters = append(allFilters, ethFilters...)
 	}
-	ethFilters, err := netlink.FilterList(device, parent)
-	if err != nil {
-		return err
-	}
-	allFilters = append(allFilters, ethFilters...)
 	for _, filter := range allFilters {
 		err = netlink.FilterDel(filter)
 		if err != nil {

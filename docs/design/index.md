@@ -82,6 +82,17 @@ Host networking is therefore not supported: `nerdctl run --net=host`,
 `docker run --network host`, and Kubernetes pods with `hostNetwork: true`
 will not work with `urunc` and might break the network of the host.
 
+Only one guest in a network namespace gets its network. The first one marks
+the namespace as taken by binding the abstract unix socket
+`@urunc/netns-claim` there, and its monitor holds the socket until it exits.
+Another guest that starts in the same namespace, for example a second
+`urunc` container of the same pod, boots without a network device. Binding an
+abstract socket needs no privilege, so any process in the namespace, such as
+another container of the pod, can hold the address too: the `urunc` guests of
+that pod then boot without a network device, and their tap devices stay
+until the namespace is removed. The containers of a pod share its network
+namespace and are one trust domain, and the effect stays in that pod.
+
 ## Native and libcontainer modes
 
 `urunc` can prepare the execution environment of the monitor in two ways, which

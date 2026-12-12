@@ -17,6 +17,7 @@ package unikernels
 import (
 	"fmt"
 	"net"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -31,13 +32,19 @@ const (
 	LinuxUnikernel   string = "linux"
 	urunitConfPath   string = "/urunit.conf"
 	retainInitrdPath string = "/sys/firmware/initrd"
-	defaultHostname  string = "urunc"
-	envStartMarker   string = "UES"
-	envEndMarker     string = "UEE"
-	lpcStartMarker   string = "UCS" // Linux process config start marker
-	lpcEndMarker     string = "UCE" // Linux process config end marker
-	blkStartMarker   string = "UBS" // Block-based mounts start marker
-	blkEndMarker     string = "UBE" // Block-based mounts end marker
+	// containerBootInit is the init of a generic container boot: /init in the
+	// boot initrd. It is the init mode of the urunit binary, which mounts the
+	// shared container rootfs, switches to it and becomes the supervisor of
+	// the container's command. The exec agent runs inside that supervisor.
+	containerBootInit string = "/init"
+	defaultHostname   string = "urunc"
+	envStartMarker    string = "UES"
+	envEndMarker      string = "UEE"
+	lpcStartMarker    string = "UCS" // Linux process config start marker
+	lpcEndMarker      string = "UCE" // Linux process config end marker
+	blkStartMarker    string = "UBS" // Block-based mounts start marker
+	blkEndMarker      string = "UBE" // Block-based mounts end marker
+	padMarker         string = "PAD" // Ends the configuration; padding follows
 )
 
 type Linux struct {
@@ -50,8 +57,20 @@ type Linux struct {
 	Net        LinuxNet
 	Blk        []types.BlockDevParams
 	RootFsType string
+	// RootFsFsType is the filesystem of a block rootfs (e.g. ext2). A generic
+	// container boot uses it to spell rootfstype= on the kernel command line so
+	// the boot initrd's /init can mount /dev/vda.
+	RootFsFsType string
+	// Verbose mirrors urunc's log verbosity: when false the guest kernel boots
+	// quietly (see CommandString).
+	Verbose    bool
 	InitrdConf bool
 	ProcConfig types.ProcessConfig
+	// ContainerBoot marks a generic container boot (see types.UnikernelParams).
+	// The guest then boots BootInitrd, the host boot initrd mounted into the
+	// monitor rootfs, through a private copy carrying the urunit configuration.
+	ContainerBoot bool
+	BootInitrd    string
 }
 
 type LinuxNet struct {
@@ -89,19 +108,54 @@ func kernelHostname(name string) string {
 	return name
 }
 
+// initEntry is the init the kernel starts: the application, or for a
+// container boot the boot initrd's /init, on every host and under every root.
+func (l *Linux) initEntry() string {
+	if !l.ContainerBoot || (l.App != "" && l.App != containerBootInit) {
+		return l.App
+	}
+	return containerBootInit
+}
+
 func (l *Linux) CommandString() (string, error) {
 	rdinit := ""
 	bootParams := "panic=-1"
 
 	// TODO: Check if this check causes any performance drop
 	// or explore alternative implementations
+	// Mirror urunc's log verbosity onto the guest kernel console. When urunc is
+	// not in a debug level, boot quietly (quiet lowers the console log level so
+	// only warnings and worse are printed); a debug level leaves the kernel's
+	// default verbose console output in place.
+	if !l.Verbose {
+		bootParams += " quiet"
+	}
+
 	consoleStr := ""
-	// TODO: Check under which conditions console should be set to
-	// ttyS0 or ttyAMA0. Currently, we have noticed that FC requires ttyS0
-	// and Qemu ttyAMA0 for aarch64 while for amd64 both are fine with ttyS0
-	if runtime.GOARCH == "arm64" && l.Monitor == "qemu" {
+	switch {
+	case l.ContainerBoot && (l.Monitor == "qemu" || l.Monitor == "cloud-hypervisor"):
+		// The boot kernel of a container boot must have
+		// CONFIG_VIRTIO_CONSOLE=y (docs/package/index.md, bootKernel). QEMU
+		// and Cloud Hypervisor provide a virtio console (hvc0). Prefer it over
+		// the emulated UART, where every output byte costs a VM exit, and
+		// a guest writing a burst to stdout blocks until the UART drains.
+		// With no UART in use, also skip the 8250 driver probing at boot.
+		//
+		// On arm64, Cloud Hypervisor's UART is a PL011, ttyAMA0, with no
+		// ttyS0, and enabling it appends earlycon= to the command line
+		// after the "--" that starts the app's arguments.
+		//
+		// Firecracker has no virtio console, so it keeps ttyS0 on both
+		// amd64 and arm64.
+		consoleStr = "console=hvc0 8250.nr_uarts=0"
+	case l.Monitor == "hvi" && runtime.GOARCH == "arm64":
 		consoleStr = "console=ttyAMA0"
-	} else {
+	case l.Monitor == "qemu" && runtime.GOARCH == "arm64":
+		// Any other Linux guest brings its own kernel, which may lack a
+		// virtio console, and keeps the UART. QEMU's arm64 UART is a
+		// PL011.
+		consoleStr = "console=ttyAMA0"
+	default:
 		consoleStr = "console=ttyS0"
 	}
 	bootParams += " " + consoleStr
@@ -109,6 +163,12 @@ func (l *Linux) CommandString() (string, error) {
 	switch l.RootFsType {
 	case "block":
 		rootParams := "root=/dev/vda rw"
+		// A generic container boot hands mounting to the boot initrd's /init,
+		// which needs the filesystem to mount /dev/vda. A urunit guest mounts the
+		// rootfs itself and does not need it on the command line.
+		if l.ContainerBoot && l.RootFsFsType != "" {
+			rootParams += " rootfstype=" + l.RootFsFsType
+		}
 		bootParams += " " + rootParams
 	case "initrd":
 		rootParams := "root=/dev/ram0 rw"
@@ -130,26 +190,43 @@ func (l *Linux) CommandString() (string, error) {
 			kernelHostname(l.Hostname))
 		bootParams += " " + netParams
 	}
-	if !l.InitrdConf {
+	switch {
+	case !l.InitrdConf:
 		for _, eVar := range l.Env {
 			bootParams += " " + eVar
 		}
-	} else {
-		if l.RootFsType == "initrd" {
-			bootParams += " URUNIT_CONFIG="
-			bootParams += urunitConfPath
-		} else {
-			bootParams += " retain_initrd URUNIT_CONFIG="
-			bootParams += retainInitrdPath
-		}
+	case l.ContainerBoot:
+		// The environment travels in the urunit configuration appended to the
+		// boot initrd. Its /init copies that file into the new root and points
+		// urunit at it with URUNIT_CONFIG, so nothing is needed here. The root
+		// parameters above stay: /init mounts the rootfs they describe itself,
+		// since with an initramfs the kernel leaves that to early userspace.
+		rdinit = "rd"
+	case l.RootFsType == "initrd":
+		bootParams += " URUNIT_CONFIG="
+		bootParams += urunitConfPath
+	default:
+		bootParams += " retain_initrd URUNIT_CONFIG="
+		bootParams += retainInitrdPath
 	}
 	if !IsIPInSubnet(l.Net) {
 		bootParams += " URUNIT_DEFROUTE=1"
 	}
-	if l.App != "" {
-		initParams := rdinit + "init=" + l.App
-		// urunit takes the application command from its configuration
-		if !l.InitrdConf {
+	// Cloud Hypervisor restarts the VM on a guest reset instead of exiting (it
+	// has no -no-reboot), which would loop a block boot forever and fail a
+	// shared-fs one on the gone virtiofsd. Tell urunit to power the guest off
+	// instead, which Cloud Hypervisor turns into a clean exit. qemu (-no-reboot)
+	// and firecracker already exit on a reset, so they keep urunit's default.
+	if l.ContainerBoot && l.Monitor == "cloud-hypervisor" {
+		bootParams += " URUNIT_POWEROFF=1"
+	}
+	if app := l.initEntry(); app != "" {
+		initParams := rdinit + "init=" + app
+		// The kernel command line cannot carry an arbitrary argument list: it
+		// drops quotes and empty arguments, a "--" in the command cuts it off,
+		// and it is truncated at 2048 bytes. urunit reads the command from its
+		// configuration instead, one record per argument.
+		if len(l.urunitArgs()) == 0 {
 			initParams += " -- " + l.Command
 		}
 		bootParams += " " + initParams
@@ -240,12 +317,12 @@ func (l *Linux) MonitorCli() types.MonitorCliArgs {
 		extraCliArgs := types.MonitorCliArgs{
 			OtherArgs: []string{"-no-reboot", "-nodefaults"},
 		}
-		if l.InitrdConf && l.RootFsType != "initrd" {
+		if l.urunitConfAsInitrd() {
 			extraCliArgs.ExtraInitrd = urunitConfPath
 		}
 		return extraCliArgs
 	case "firecracker", "cloud-hypervisor":
-		if l.InitrdConf && l.RootFsType != "initrd" {
+		if l.urunitConfAsInitrd() {
 			return types.MonitorCliArgs{
 				ExtraInitrd: urunitConfPath,
 			}
@@ -256,8 +333,40 @@ func (l *Linux) MonitorCli() types.MonitorCliArgs {
 	}
 }
 
+// urunitConfAsInitrd reports whether the urunit configuration is handed to the
+// guest as the initrd itself (read back through /sys/firmware/initrd). That is
+// the case for a urunit guest with a non-initrd rootfs, except for a generic
+// container boot, which has a real boot initrd and appends the configuration
+// to it.
+func (l *Linux) urunitConfAsInitrd() bool {
+	return l.InitrdConf && l.RootFsType != "initrd" && !l.ContainerBoot
+}
+
 func (l *Linux) Init(data types.UnikernelParams) error {
-	err := l.parseCmdLine(data.CmdLine)
+	err := l.configure(data)
+	if err != nil {
+		return err
+	}
+	if l.InitrdConf {
+		err := l.setupUrunitConfig(data.Rootfs)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// configure sets up l from data without writing anything.
+func (l *Linux) configure(data types.UnikernelParams) error {
+	l.ContainerBoot = data.ContainerBoot
+	l.BootInitrd = data.InitrdPath
+	var err error
+	if l.ContainerBoot {
+		err = l.parseContainerBootCmdLine(data.CmdLine)
+	} else {
+		err = l.parseCmdLine(data.CmdLine)
+	}
 	if err != nil {
 		return err
 	}
@@ -265,6 +374,8 @@ func (l *Linux) Init(data types.UnikernelParams) error {
 	l.configureNetwork(data.Net)
 	l.Blk = data.Block
 	l.RootFsType = data.Rootfs.Type
+	l.RootFsFsType = data.Rootfs.FsType
+	l.Verbose = data.Verbose
 	l.Env = data.EnvVars
 	l.Monitor = data.Monitor
 	l.Hostname = data.Hostname
@@ -273,14 +384,9 @@ func (l *Linux) Init(data types.UnikernelParams) error {
 	// if the application contains urunit, then we assume
 	// that the init process is based on our urunit
 	// and hence it can handle the information we pass to
-	// it through initrd.
-	l.InitrdConf = strings.Contains(l.App, "urunit")
-	if l.InitrdConf {
-		err := l.setupUrunitConfig(data.Rootfs)
-		if err != nil {
-			return err
-		}
-	}
+	// it through initrd. A generic container boot always hands over to the
+	// urunit shipped in its boot initrd.
+	l.InitrdConf = l.ContainerBoot || strings.Contains(l.App, "urunit")
 
 	return nil
 }
@@ -298,6 +404,38 @@ func (l *Linux) parseCmdLine(cmdLine []string) error {
 	return nil
 }
 
+// parseContainerBootCmdLine sets up the command line of a generic container
+// boot: the boot initrd's /init is the guest init and the whole container
+// command (entrypoint and arguments) is passed to it, to be handed over to
+// urunit after the switch_root.
+func (l *Linux) parseContainerBootCmdLine(cmdLine []string) error {
+	if len(cmdLine) == 0 {
+		return fmt.Errorf("no command was specified for the container")
+	}
+
+	l.App = containerBootInit
+	l.Args = cmdLine
+	l.Command = strings.Join(normalizeArgs(cmdLine), " ")
+
+	return nil
+}
+
+// normalizeArgs trims the arguments and wraps multi-word ones in single quotes
+// for urunit compatibility.
+func normalizeArgs(cmdLine []string) []string {
+	normalizedArgs := make([]string, len(cmdLine))
+	for i, arg := range cmdLine {
+		arg = strings.TrimSpace(arg)
+		if strings.Contains(arg, " ") {
+			normalizedArgs[i] = "'" + arg + "'"
+		} else {
+			normalizedArgs[i] = arg
+		}
+	}
+
+	return normalizedArgs
+}
+
 // configureNetwork sets up network parameters.
 func (l *Linux) configureNetwork(net types.NetDevParams) {
 	l.Net.Address = net.IP
@@ -307,12 +445,17 @@ func (l *Linux) configureNetwork(net types.NetDevParams) {
 
 // setupUrunitConfig creates the urunit configuration file with environment variables.
 func (l *Linux) setupUrunitConfig(rfs types.RootfsParams) error {
-	urunitConfig := l.buildUrunitConfig()
+	urunitConfig, err := l.buildUrunitConfig()
+	if err != nil {
+		return fmt.Errorf("failed to setup urunit config: %w", err)
+	}
 
-	var err error
-	if l.RootFsType == "initrd" {
+	switch {
+	case l.ContainerBoot:
+		err = l.setupContainerBootInitrd(urunitConfig)
+	case l.RootFsType == "initrd":
 		err = initrd.AddFileToInitrd(constants.ContainerRootfsMountPath, rfs.Path, urunitConfig, urunitConfPath)
-	} else {
+	default:
 		err = createFile(urunitConfPath, urunitConfig)
 	}
 
@@ -323,58 +466,206 @@ func (l *Linux) setupUrunitConfig(rfs types.RootfsParams) error {
 	return nil
 }
 
-// buildEnvConfig creates the environment configuration content for urunit.
-func (l *Linux) buildUrunitConfig() string {
-	// Format: UES\n<env1>\n<env2>\n...\nUEE\n
-	var sb strings.Builder
-	sb.WriteString(envStartMarker)
-	sb.WriteString("\n")
-	if len(l.Env) > 0 {
-		sb.WriteString(strings.Join(l.Env, "\n"))
-		sb.WriteString("\n")
+// setupContainerBootInitrd writes the initrd a generic container boot guest
+// actually boots: a private copy of the host boot initrd, which is mounted
+// read-only into the monitor rootfs and shared by every container booting
+// from it, with only the urunit configuration of this container appended as
+// /urunit.conf. The initrd's /init copies that file into the new root and
+// points urunit at it. Everything else the guest needs (the command line, the
+// environment and the network files) reaches it through the kernel command
+// line, this configuration and the bind mounts of the shared rootfs.
+// guestInitrdName is constants.ContainerBootGuestInitrdPath inside
+// constants.ContainerBootDir, the root initrd.AddFileToInitrd confines it to.
+var guestInitrdName = filepath.Base(constants.ContainerBootGuestInitrdPath)
+
+func (l *Linux) setupContainerBootInitrd(urunitConfig string) error {
+	if l.BootInitrd == "" {
+		return fmt.Errorf("container boot requires the path of the boot initrd")
 	}
-	sb.WriteString(envEndMarker)
-	sb.WriteString("\n")
-	sb.WriteString(lpcStartMarker)
-	sb.WriteString("\n")
-	sb.WriteString("UID:")
-	sb.WriteString(strconv.FormatUint(uint64(l.ProcConfig.UID), 10))
-	sb.WriteString("\n")
-	sb.WriteString("GID:")
-	sb.WriteString(strconv.FormatUint(uint64(l.ProcConfig.GID), 10))
-	sb.WriteString("\n")
-	sb.WriteString("WD:")
-	sb.WriteString(l.ProcConfig.WorkDir)
-	sb.WriteString("\n")
-	sb.WriteString("ARC:")
-	sb.WriteString(strconv.Itoa(len(l.Args)))
-	sb.WriteString("\n")
-	for _, arg := range l.Args {
-		sb.WriteString("ARV:")
-		sb.WriteString(arg)
-		sb.WriteString("\n")
+
+	err := copyFile(l.BootInitrd, constants.ContainerBootGuestInitrdPath)
+	if err != nil {
+		return fmt.Errorf("could not copy the boot initrd: %w", err)
 	}
-	sb.WriteString(lpcEndMarker)
-	sb.WriteString("\n")
-	sb.WriteString(blkStartMarker)
-	sb.WriteString("\n")
-	for _, b := range l.Blk {
+
+	err = initrd.AddFileToInitrd(constants.ContainerBootDir, guestInitrdName, urunitConfig, urunitConfPath)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// buildUrunitConfig creates the configuration content for urunit from the
+// guest's environment, process identity and block mounts.
+func (l *Linux) buildUrunitConfig() (string, error) {
+	return renderUrunitConfig(l.urunitRecordEnd(), l.Env, l.ProcConfig, l.urunitArgs(), l.Blk, l.Monitor)
+}
+
+// urunitRecordEnd returns the byte that ends every record of the guest's urunit
+// configuration. A container boot runs the urunit of the boot initrd, built at
+// packaging/container-initrd/urunit.pin, which reads NUL-terminated records.
+// Any other urunit guest brings its own urunit, and urunit v0.1.0 and main
+// read only new line terminated records, so it gets those.
+func (l *Linux) urunitRecordEnd() byte {
+	if l.ContainerBoot {
+		return urunitNULRecords
+	}
+	return urunitLineRecords
+}
+
+// urunitArgs returns the application command for urunit's configuration, one
+// entry per argument. Only urunit reads it from its configuration, so any
+// other init gets none and takes the command from the kernel command line.
+func (l *Linux) urunitArgs() []string {
+	if !l.InitrdConf {
+		return nil
+	}
+	return l.Args
+}
+
+// renderUrunitConfig renders a urunit configuration from the container's
+// environment, process identity, command and auxiliary block mounts (the
+// UES/UEE environment, UCS/UCE process config and UBS/UBE block mounts), with
+// every record ended by end. monitor is the monitor family: firecracker names
+// its block devices with an FC prefix. It fails for a value that can not be
+// written as a single record (see urunitConfig.value).
+func renderUrunitConfig(end byte, env []string, proc types.ProcessConfig, args []string, blk []types.BlockDevParams, monitor string) (string, error) {
+	c := newUrunitConfig(end)
+	c.envs(env)
+	c.record(lpcStartMarker)
+	c.record("UID:", strconv.FormatUint(uint64(proc.UID), 10))
+	c.record("GID:", strconv.FormatUint(uint64(proc.GID), 10))
+	c.value("the working directory", "WD:", proc.WorkDir)
+	if len(args) > 0 {
+		c.record("ARC:", strconv.Itoa(len(args)))
+		for _, a := range args {
+			c.value("an argument", "ARV:", a)
+		}
+	}
+	c.record(lpcEndMarker)
+	c.blocks(blk, monitor)
+	return c.String(), c.err
+}
+
+// CheckUrunitConfig returns an error if the guest of unikernelType started
+// with data reads a urunit configuration and one of its values can not be
+// written there (see urunitConfig.value). It writes nothing, so create can
+// refuse such a container before the guest is set up.
+func CheckUrunitConfig(unikernelType string, data types.UnikernelParams) error {
+	switch unikernelType {
+	case LinuxUnikernel:
+		l := newLinux()
+		if err := l.configure(data); err != nil {
+			// Init refuses the command when the guest starts.
+			return nil
+		}
+		if !l.InitrdConf {
+			return nil
+		}
+		_, err := l.buildUrunitConfig()
+		return err
+	case FreeBSDUnikernel:
+		f := newFreeBSD()
+		f.configure(data)
+		if !f.WithUrunit {
+			return nil
+		}
+		_, err := f.buildUrunitConfig()
+		return err
+	}
+	return nil
+}
+
+const (
+	// urunitNULRecords ends every record, section markers included, with a
+	// NUL character. A value is written verbatim, even if it contains new
+	// lines, and refused if it contains a NUL. This is the format of
+	// urunc-dev/urunc#1111 and nubificus/urunit#17. urunit reads it from
+	// de324cf on; earlier commits that read NUL records want a URUNIT1 record
+	// first.
+	urunitNULRecords byte = 0
+	// urunitLineRecords ends every record with a new line, the format every
+	// urunit reads. A value that contains a new line or a NUL is refused.
+	urunitLineRecords byte = '\n'
+)
+
+// urunitConfig builds a urunit configuration, with every record ended by end.
+// err is the first value that can not be written (see value).
+type urunitConfig struct {
+	sb  strings.Builder
+	end byte
+	err error
+}
+
+func newUrunitConfig(end byte) *urunitConfig {
+	return &urunitConfig{end: end}
+}
+
+// record writes the concatenation of parts as a single record.
+func (c *urunitConfig) record(parts ...string) {
+	for _, p := range parts {
+		c.sb.WriteString(p)
+	}
+	c.sb.WriteByte(c.end)
+}
+
+// value writes the record key followed by v, a value urunc does not choose
+// (e.g. an argument of the container). urunit splits the configuration at
+// every NUL, and the legacy format at every new line too, so a value with one
+// of them would end its record early and add records of its own, e.g. a UID:
+// that overrides the user of the process. The first such value is kept in
+// c.err, named by what. The value itself is not part of the error, since
+// it might be a secret.
+func (c *urunitConfig) value(what string, key string, v string) {
+	if c.err == nil {
+		switch {
+		case strings.IndexByte(v, 0) >= 0:
+			c.err = fmt.Errorf("%s contains a NUL character, which the guest's urunit configuration can not carry", what)
+		case strings.IndexByte(v, c.end) >= 0:
+			c.err = fmt.Errorf("%s contains a new line, which the guest's urunit configuration can not carry", what)
+		}
+	}
+	c.record(key, v)
+}
+
+// envs writes the environment variable list.
+func (c *urunitConfig) envs(env []string) {
+	c.record(envStartMarker)
+	for _, e := range env {
+		name, _, _ := strings.Cut(e, "=")
+		c.value(fmt.Sprintf("environment variable %q", name), "", e)
+	}
+	c.record(envEndMarker)
+}
+
+// blocks writes the block-based mounts, except the rootfs.
+func (c *urunitConfig) blocks(blk []types.BlockDevParams, monitor string) {
+	c.record(blkStartMarker)
+	for _, b := range blk {
 		if b.ID == "rootfs" {
 			continue
 		}
-		sb.WriteString("ID:")
-		if l.Monitor == "firecracker" {
-			sb.WriteString("FC")
+		id := b.ID
+		if monitor == "firecracker" {
+			id = "FC" + id
 		}
-		sb.WriteString(b.ID)
-		sb.WriteString("\n")
-		sb.WriteString("MP:")
-		sb.WriteString(b.MountPoint)
-		sb.WriteString("\n")
+		c.value("a block device id", "ID:", id)
+		c.value("the mount point of a block device", "MP:", b.MountPoint)
 	}
-	sb.WriteString(blkEndMarker)
-	sb.WriteString("\n")
-	return sb.String()
+	c.record(blkEndMarker)
+}
+
+// padTo ends the configuration with a PAD record and pads it with new lines
+// to a multiple of size bytes. urunit ignores everything after PAD.
+func (c *urunitConfig) padTo(size int) {
+	c.record(padMarker)
+	for c.sb.Len()%size != 0 {
+		c.sb.WriteByte('\n')
+	}
+}
+
+func (c *urunitConfig) String() string {
+	return c.sb.String()
 }
 
 func newLinux() *Linux {

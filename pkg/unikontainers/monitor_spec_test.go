@@ -18,12 +18,15 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/urunc-dev/urunc/internal/constants"
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 )
 
@@ -180,4 +183,72 @@ func TestMonitorSpecFile(t *testing.T) {
 		_, err := LoadMonitorSpec(t.TempDir())
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
+}
+
+// The quota reaches the monitor only for a container boot. A unikernel given
+// the same limit keeps the monitor default.
+func TestBuildMonitorSpecVCPUs(t *testing.T) {
+	t.Parallel()
+	limit := cpuResources(i64(200000), u64(100000), "")
+
+	u, rootfsParams := newSpecUnikontainer(t, t.TempDir())
+	u.Spec.Linux.Resources = limit
+	u.State.Annotations[annotBootKernel] = "/opt/urunc/boot/bzImage"
+	u.State.Annotations[annotBootInitrd] = "/opt/urunc/boot/container-initrd"
+	require.True(t, u.isContainerBoot())
+	got := u.buildMonitorSpec(rootfsParams, monitorResources{})
+	assert.Equal(t, uint(min(2, runtime.NumCPU())), got.ExecArgs.VCPUs)
+
+	u, rootfsParams = newSpecUnikontainer(t, t.TempDir())
+	u.Spec.Linux.Resources = limit
+	require.False(t, u.isContainerBoot())
+	got = u.buildMonitorSpec(rootfsParams, monitorResources{})
+	assert.Equal(t, u.UruncCfg.Monitors["qemu"].DefaultVCPUs, got.ExecArgs.VCPUs)
+}
+
+// In libcontainer mode the monitor has only the container's capabilities, so
+// "urunc create" makes /run/urunc in the monitor rootfs for a monitor that
+// binds its agent socket there, and only for one.
+func TestWriteMonitorSpecMakesMonitorSockDir(t *testing.T) {
+	t.Parallel()
+	me := specs.User{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())} //nolint:gosec
+	for _, tc := range []struct {
+		name string
+		vmm  string
+		boot bool
+		want bool
+	}{
+		{"a container boot on firecracker", "firecracker", true, true},
+		{"a container boot on qemu", "qemu", true, false},
+		{"a unikernel on firecracker", "firecracker", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			monRootfs := t.TempDir()
+			u, rootfsParams := newSpecUnikontainer(t, monRootfs)
+			u.Spec.Process.User = me
+			u.State.Annotations[annotHypervisor] = tc.vmm
+			if tc.boot {
+				u.State.Annotations[annotType] = "linux"
+				u.State.Annotations[annotBootKernel] = "/opt/urunc/boot/bzImage"
+				u.State.Annotations[annotBootInitrd] = "/opt/urunc/boot/container-initrd"
+			}
+			cfg := u.UruncCfg.Monitors[tc.vmm]
+			cfg.BinaryPath = "/bin/true"
+			u.UruncCfg.Monitors[tc.vmm] = cfg
+
+			require.NoError(t, u.writeMonitorSpec(rootfsParams, monitorResources{}))
+
+			fi, err := os.Stat(filepath.Join(monRootfs, constants.MonitorSockDir))
+			if !tc.want {
+				assert.True(t, os.IsNotExist(err), "%s made for %s", constants.MonitorSockDir, tc.name)
+				return
+			}
+			require.NoError(t, err)
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			require.True(t, ok)
+			assert.Equal(t, me.UID, st.Uid)
+			assert.Equal(t, me.GID, st.Gid)
+		})
+	}
 }

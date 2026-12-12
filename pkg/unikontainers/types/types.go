@@ -42,7 +42,10 @@ type VMM interface {
 	// (no-op).
 	PreExec(args ExecArgs) error
 	Stop(int) error
-	Signal(int, unix.Signal) error
+	// Signal delivers a signal to the monitor with the given pid. ctrlSock is
+	// a dialable path to the monitor's control socket, or empty if there is
+	// none, for a monitor that turns a signal into a request to the guest.
+	Signal(pid int, sig unix.Signal, ctrlSock string) error
 	Path() string
 	UsesKVM() bool
 	// UsesTUNTAP reports whether the guest gets its network through a tap
@@ -93,6 +96,10 @@ type RootfsParams struct {
 	Path        string // The path in the host where rootfs resides
 	MountedPath string // The mountpoint in the host where the rootfs is mounted
 	MonRootfs   string // The rootfs for the monitor process
+	// FsType is the filesystem of a block rootfs (e.g. ext2, ext4). A generic
+	// container boot on a block device needs it on the kernel command line so the
+	// boot initrd's /init can mount /dev/vda; other rootfs types leave it empty.
+	FsType string
 }
 
 // Specific to Linux
@@ -116,6 +123,16 @@ type UnikernelParams struct {
 	Block      []BlockDevParams
 	Rootfs     RootfsParams  // Information about rootfs
 	ProcConf   ProcessConfig // Information for the process execution inside the guest
+	// ContainerBoot marks a generic container boot: an unmodified OCI image
+	// booted with a host kernel and boot initrd, whose /init mounts the shared
+	// container rootfs and hands over to urunit. InitrdPath then names the
+	// boot initrd inside the monitor rootfs.
+	ContainerBoot bool
+	// Verbose asks the guest to be more talkative on its console, mirroring
+	// urunc's own log verbosity (the [log] level in the config). A Linux guest
+	// boots quietly by default and only logs the full kernel messages when this
+	// is set.
+	Verbose bool
 }
 
 // ExecArgs holds the data required by Execve to start the VMM
@@ -132,6 +149,8 @@ type ExecArgs struct {
 	UnikernelPath string   // The path of the unikernel inside rootfs
 	InitrdPath    string   // The path to the initrd of the unikernel
 	SnapshotPath  string   // The directory of a saved hluk snapshot inside the image; empty boots the kernel and initrd
+	AgentVsockCID int      // Guest CID of the vhost-vsock device for the in-guest exec agent; 0 disables it
+	AgentVsockUDS string   // firecracker, cloud-hypervisor and hvi: monitor-rootfs path of the agent's vsock unix socket (qemu uses host vhost-vsock instead)
 	VAccelType    string   // Specifies the vAccel acceleration type(e.g. vsock). When empty, vAccel is disabled
 	VSockDevPath  string   // The directory inside the monitor rootfs with the vAccel unix sockets
 	VSockDevID    int      // The guest-cid

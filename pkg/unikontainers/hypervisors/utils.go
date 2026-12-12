@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -33,6 +34,21 @@ func cpuArch() string {
 	default:
 		return ""
 	}
+}
+
+// wantsVirtioConsole reports whether a guest kernel command line selects the
+// virtio console, hvc0. Only the kernel's own parameters count: whatever
+// follows "--" is the init's arguments.
+func wantsVirtioConsole(cmdline string) bool {
+	for _, f := range strings.Fields(cmdline) {
+		switch f {
+		case "--":
+			return false
+		case "console=hvc0":
+			return true
+		}
+	}
+	return false
 }
 
 func bytesToMiB(bytes uint64) uint64 {

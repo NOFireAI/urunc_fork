@@ -679,6 +679,26 @@ host_libs = ["/usr//lib"]
 		assert.NotContains(t, err.Error(), "firecracker")
 	})
 
+	t.Run("annotation_host_dirs", func(t *testing.T) {
+		t.Parallel()
+		config, err := LoadUruncConfig(writeTestConfig(t, "[runtime]\nvAccel = false\n"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{DefaultAnnotationHostDir}, config.Runtime.AnnotationHostDirs)
+
+		config, err = LoadUruncConfig(writeTestConfig(t, "[runtime]\nannotation_host_dirs = [\"/var/lib/brig/data\", \"/srv/guest\"]\n"))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"/var/lib/brig/data", "/srv/guest"}, config.Runtime.AnnotationHostDirs)
+
+		config, err = LoadUruncConfig(writeTestConfig(t, "[runtime]\nannotation_host_dirs = []\n"))
+		require.NoError(t, err)
+		assert.Empty(t, config.Runtime.AnnotationHostDirs)
+
+		for _, dir := range []string{"guest", "/opt/urunc/../guest", "/opt/urunc/share/guest/"} {
+			_, err = LoadUruncConfig(writeTestConfig(t, "[runtime]\nannotation_host_dirs = [\""+dir+"\"]\n"))
+			assert.ErrorContains(t, err, "annotation_host_dirs", dir)
+		}
+	})
+
 	t.Run("missing file returns defaults", func(t *testing.T) {
 		t.Parallel()
 		config, err := LoadUruncConfig(filepath.Join(t.TempDir(), "does-not-exist.toml"))

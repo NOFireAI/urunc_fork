@@ -36,7 +36,7 @@ type Qemu struct {
 	vhost      bool
 }
 
-func (q *Qemu) Signal(pid int, signal unix.Signal) error {
+func (q *Qemu) Signal(pid int, signal unix.Signal, _ string) error {
 	return signalProcess(pid, signal)
 }
 
@@ -82,13 +82,25 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 		"-enable-kvm",      // Enable KVM to use CPU virt extensions
 		"-display", "none", // Disable graphic output
 		"-vga", "none",
-		"-serial", "stdio",
 		"-monitor", "null",
 	}
 	// Expose the QMP socket only when socket_path is set. server=on,wait=off lets
 	// QEMU boot without waiting for a client.
 	if args.SocketPath != "" {
 		exArgs = append(exArgs, "-qmp", "unix:"+args.SocketPath+",server=on,wait=off")
+	}
+	// A guest asking for hvc0 gets a virtio console, where console I/O rides
+	// virtqueues instead of trapping on every UART register access. Any other
+	// guest keeps the emulated UART on stdio. signal=off leaves terminal
+	// signals (e.g. Ctrl-C) to the guest.
+	if wantsVirtioConsole(args.Command) {
+		exArgs = append(exArgs,
+			"-chardev", "stdio,id=urunc-console,signal=off",
+			"-device", "virtio-serial-pci",
+			"-device", "virtconsole,chardev=urunc-console",
+		)
+	} else {
+		exArgs = append(exArgs, "-serial", "stdio")
 	}
 
 	if args.VCPUs > 0 {
@@ -149,6 +161,12 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 		exArgs = append(exArgs, "-initrd", args.InitrdPath)
 	}
 
+	// A vhost-user daemon maps the guest memory, so the rootfs share needs it in
+	// a shared file.
+	if args.Sharedfs.Type == "virtiofs" {
+		objArg := fmt.Sprintf("memory-backend-file,id=mem,size=%sM,mem-path=/tmp,share=on", qemuMem)
+		exArgs = append(exArgs, "-object", objArg, "-numa", "node,memdev=mem")
+	}
 	switch args.Sharedfs.Type {
 	case "9pfs":
 		// The 9p transport depends on the guest, so let the guest supply
@@ -156,10 +174,7 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 		sharedFSOption := ukernel.MonitorSharedfsCli(args.Sharedfs.Type, args.Sharedfs.Path)
 		exArgs = append(exArgs, sharedFSOption...)
 	case "virtiofs":
-		objArg := fmt.Sprintf("memory-backend-file,id=mem,size=%sM,mem-path=/tmp,share=on", qemuMem)
 		exArgs = append(exArgs,
-			"-object", objArg,
-			"-numa", "node,memdev=mem",
 			"-chardev", "socket,id=char0,path=/tmp/vhostqemu",
 			"-device", "vhost-user-fs-pci,queue-size=1024,chardev=char0,tag=fs0",
 		)
@@ -173,8 +188,14 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 	}
 	exArgs = append(exArgs, extraMonArgs.OtherArgs...)
 
+	// One vhost-vsock device carries the guest CID for both the exec agent and
+	// vAccel: both derive it from the container id, so the values agree.
+	vsockCID := args.AgentVsockCID
 	if args.VAccelType == "vsock" {
-		vsockArg := fmt.Sprintf("vhost-vsock-pci,id=vhost-vsock-pci0,guest-cid=%d", args.VSockDevID)
+		vsockCID = args.VSockDevID
+	}
+	if vsockCID != 0 {
+		vsockArg := fmt.Sprintf("vhost-vsock-pci,id=vhost-vsock-pci0,guest-cid=%d", vsockCID)
 		exArgs = append(exArgs, "-device", vsockArg)
 	}
 

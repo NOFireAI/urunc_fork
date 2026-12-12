@@ -60,7 +60,17 @@ type UruncRuntime struct {
 	Libcontainer bool `toml:"libcontainer"`
 	// VAccel is required to accept vAccel related annotations.
 	VAccel bool `toml:"vAccel"`
+	// AnnotationHostDirs are the host directories the host path annotations
+	// (bootKernel and bootInitrd) may name a file under, after
+	// symlinks are resolved. An empty list refuses them all. Only create
+	// checks them, so they are not recorded in state.json.
+	AnnotationHostDirs []string `toml:"annotation_host_dirs"`
 }
+
+// DefaultAnnotationHostDir is the default of [runtime] annotation_host_dirs:
+// the directory for the container boot kernel and initrd under /opt/urunc,
+// the prefix urunc-deploy installs urunc's monitors and data files in.
+const DefaultAnnotationHostDir = "/opt/urunc/share/guest"
 
 // state.json annotation keys with the runtime settings.
 const (
@@ -140,8 +150,9 @@ func defaultTimestampsConfig() UruncTimestamps {
 
 func defaultRuntimeConfig() UruncRuntime {
 	return UruncRuntime{
-		Libcontainer: false,
-		VAccel:       false,
+		Libcontainer:       false,
+		VAccel:             false,
+		AnnotationHostDirs: []string{DefaultAnnotationHostDir},
 	}
 }
 
@@ -220,8 +231,8 @@ func LoadUruncConfig(path string) (*UruncConfig, error) {
 		cfg.Monitors[name] = mon
 	}
 	// Same issue for [extra_binaries.virtiofsd], the only supported extra binary today.
+	def := defaultExtraBinConfig()["virtiofsd"]
 	if bin, ok := cfg.ExtraBins["virtiofsd"]; ok {
-		def := defaultExtraBinConfig()["virtiofsd"]
 		if bin.Path == "" {
 			bin.Path = def.Path
 		}
@@ -237,6 +248,12 @@ func LoadUruncConfig(path string) (*UruncConfig, error) {
 			bin.Options = def.Options
 		}
 		cfg.ExtraBins["virtiofsd"] = bin
+	}
+	for _, dir := range cfg.Runtime.AnnotationHostDirs {
+		err = checkConfigPath("annotation_host_dirs", dir)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid runtime: %w", err))
+		}
 	}
 	err = errors.Join(errs...)
 	if err != nil {

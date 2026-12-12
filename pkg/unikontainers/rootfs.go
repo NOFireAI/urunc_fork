@@ -27,6 +27,7 @@ import (
 
 	"github.com/urunc-dev/urunc/pkg/unikontainers/hypervisors"
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
+	"github.com/urunc-dev/urunc/pkg/unikontainers/unikernels"
 )
 
 // TODO: Find and set the correct size for the tmpfs in the host
@@ -201,6 +202,74 @@ func newRootfsResult(rootfsType string, path string, mountedPath string) types.R
 	}
 }
 
+// chooseRootfs determines the best rootfs configuration based on available options
+// Priority order:
+//  1. Initrd (if specified)
+//  2. Explicit block device annotation (if mounted at /)
+//  3. Container rootfs as block device (if MountRootfs=true and supported)
+//  4. Container rootfs as shared-fs: virtiofs > 9pfs (if MountRootfs=true and supported)
+//  5. No rootfs
+func ChooseRootfs(bundle, specRoot string, annot map[string]string, cfg *UruncConfig) (types.RootfsParams, error) {
+	bundleDir := filepath.Clean(bundle)
+	rootfsDir := filepath.Clean(specRoot)
+	rootfsDir, err := resolveAgainstBase(bundleDir, rootfsDir)
+	if err != nil {
+		uniklog.Errorf("could not resolve rootfs directory %s: %v", rootfsDir, err)
+		return types.RootfsParams{}, err
+	}
+
+	if cfg == nil {
+		return types.RootfsParams{}, fmt.Errorf("urunc config is required for guest rootfs selection")
+	}
+
+	unikernelType := annot[annotType]
+	unikernel, err := unikernels.New(unikernelType)
+	if err != nil {
+		return types.RootfsParams{}, err
+	}
+
+	vmmType := annot[annotHypervisor]
+	vmm, err := hypervisors.NewVMM(hypervisors.VmmType(vmmType), cfg.Monitors)
+	if err != nil {
+		return types.RootfsParams{}, err
+	}
+
+	virtiofsdConfig := cfg.ExtraBins["virtiofsd"]
+
+	selector := &rootfsSelector{
+		bundle:     bundleDir,
+		cntrRootfs: rootfsDir,
+		annot:      annot,
+		unikernel:  unikernel,
+		vmm:        vmm,
+		vfsdPath:   virtiofsdConfig.Path,
+	}
+
+	// Priority 1: Initrd
+	result, ok := selector.tryInitrd()
+	if ok {
+		return switchMonRootfs(result, bundleDir), nil
+	}
+
+	// Priority 2: Explicit block annotation
+	result, ok = selector.tryExplicitBlock()
+	if ok {
+		return switchMonRootfs(result, bundleDir), nil
+	}
+
+	// Priority 3 & 4: Container rootfs (block or shared-fs)
+	result, ok = selector.tryContainerRootfs()
+	if ok {
+		return switchMonRootfs(result, bundleDir), nil
+	}
+	if selector.shouldMountContainerRootfs() {
+		return types.RootfsParams{}, fmt.Errorf("can not use the container rootfs as the sandbox's guest rootfs through block or shared-fs")
+	}
+	uniklog.Info("no rootfs configured for guest")
+	result = newRootfsResult("", "", selector.cntrRootfs)
+	return switchMonRootfs(result, bundleDir), nil
+}
+
 // tryInitrd checks for initrd-based rootfs based on annotation values
 func (rs *rootfsSelector) tryInitrd() (types.RootfsParams, bool) {
 	initrdPath := rs.annot[annotInitrd]
@@ -259,7 +328,11 @@ func (rs *rootfsSelector) tryContainerBlockRootfs() (types.RootfsParams, bool) {
 		return types.RootfsParams{}, false
 	}
 
-	return newRootfsResult("block", rootFsDevice.Source, rs.cntrRootfs), true
+	result := newRootfsResult("block", rootFsDevice.Source, rs.cntrRootfs)
+	// Carry the filesystem so a generic container boot can put rootfstype= on the
+	// kernel command line for the boot initrd to mount /dev/vda.
+	result.FsType = rootFsDevice.FsType
+	return result, true
 }
 
 // tryVirtiofs checks if virtiofs can be used
@@ -309,6 +382,12 @@ func (rs *rootfsSelector) tryContainerSharedFS() (types.RootfsParams, bool) {
 	return types.RootfsParams{}, false
 }
 
+// hasContainerBoot reports whether the guest is a generic container boot, i.e.
+// an unmodified image booted with a host kernel and boot initrd.
+func (rs *rootfsSelector) hasContainerBoot() bool {
+	return rs.annot[annotBootKernel] != "" && rs.annot[annotBootInitrd] != ""
+}
+
 // tryContainerRootfs tries to use container rootfs as a rootfs for the guest
 // trying first using it as block device and if not possible as a shared-fs
 func (rs *rootfsSelector) tryContainerRootfs() (types.RootfsParams, bool) {
@@ -316,7 +395,24 @@ func (rs *rootfsSelector) tryContainerRootfs() (types.RootfsParams, bool) {
 		return types.RootfsParams{}, false
 	}
 
-	// Try block-based rootfs first
+	if rs.hasContainerBoot() {
+		// A generic container boot shares the image rootfs into the guest. It
+		// prefers a shared filesystem, where the boot initrd mounts the share by
+		// the tag the kernel command line names and switch_roots into it. When the
+		// monitor has no shared-fs (firecracker), it falls back to the container
+		// rootfs as a block device, which requires it to be a real block device
+		// (e.g. the devmapper snapshotter, not overlayfs).
+		if result, ok := rs.tryContainerSharedFS(); ok {
+			return result, true
+		}
+		if result, ok := rs.tryContainerBlockRootfs(); ok {
+			return result, true
+		}
+		uniklog.Error("can not use the container rootfs as the guest rootfs through shared-fs or block")
+		return types.RootfsParams{}, false
+	}
+
+	// Try block-based rootfs first.
 	result, ok := rs.tryContainerBlockRootfs()
 	if ok {
 		return result, true

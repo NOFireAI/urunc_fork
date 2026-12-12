@@ -71,6 +71,7 @@ The `[runtime]` section controls runtime-wide behavior.
 |--------|------|---------|-------------|
 | `libcontainer` | boolean | `false` | Use libcontainer to set up the monitor's execution environment |
 | `vAccel` | boolean | `false` | Enable the support of vAccel through the `com.urunc.unikernel.vAccel` and `com.urunc.unikernel.RPCAddress` annotations |
+| `annotation_host_dirs` | list of strings | `["/opt/urunc/share/guest"]` | The host directories under which the host path annotations, `com.urunc.unikernel.bootKernel` and `com.urunc.unikernel.bootInitrd`, may name a file. An empty list refuses them all, and `["/"]` allows any host file |
 
 !!! note
 
@@ -93,12 +94,35 @@ The `[runtime]` section controls runtime-wide behavior.
     - Annotations related to vAccel in the pod description or the image MUST be
       filtered out if they come from an untrusted source.
 
+!!! warning "Host path annotations"
+
+    `bootKernel` and `bootInitrd` name host files. urunc reads the kernel
+    and the initrd as root and hands them to the guest. The shim never takes them from an image,
+    but with `pod_annotations = ["com.urunc.unikernel.*"]` in containerd's
+    configuration, as [the installation](installation.md) sets it, every pod
+    author can set them. `annotation_host_dirs` limits them to the
+    directories the operator lists: `urunc create` resolves the path and every
+    listed directory with their symlinks and fails unless the path is under
+    one of them. So a pod can not boot, for instance, the kubelet's client key
+    as its initrd.
+
+    - List only directories that hold nothing but boot files or gateway
+      sockets, such as `/opt/urunc/share/guest` for the container boot
+      kernel and initrd.
+    - The check runs when the container is created and urunc uses the path
+      later, so these directories and their parents must be writable only by
+      trusted users.
+    - Set `["/"]` only when whoever creates containers is trusted with every
+      host file, e.g. a single-user host where no pod annotations are
+      forwarded.
+
 **Example:**
 
 ```toml title="/etc/urunc/config.toml"
 [runtime]
 libcontainer = false
 vAccel = false
+annotation_host_dirs = ["/opt/urunc/share/guest"]
 ```
 
 The values are resolved when the container is created and recorded in the
@@ -315,9 +339,24 @@ privileges to the monitor's user, so the path is subject to two constraints:
   of the directories in the path. The monitor then binds the socket at
   `socket_path`; that fails if a file already exists at `socket_path` itself.
 
-`urunc` removes the socket when the container is stopped (on a terminating
-signal) and when it is deleted, so a restart that reuses the same `socket_path`
-does not find a stale socket.
+`/run/urunc`, where the monitor binds its other sockets, meets both: `urunc`
+creates it and gives it to the monitor's user before dropping privileges, so
+a path such as `/run/urunc/ch-api.sock` works for any user.
+
+`urunc` removes the socket when the monitor is killed (`SIGKILL`) and when the
+container is deleted. A socket left behind by a monitor that exited otherwise
+is removed before the next monitor binds, so a restart that reuses the same
+`socket_path` does not find a stale socket.
+
+With Cloud Hypervisor, the socket also allows a graceful stop of a generic
+container boot on x86. On `SIGTERM` or `SIGINT`, `urunc` presses the guest's
+power button through the API instead of signalling the monitor, and leaves the
+monitor and its socket in place. The guest sees an ACPI power button, and
+`urunit` stops the application with `SIGTERM` on it. If the guest does not shut
+down within the stop timeout, the `SIGKILL` that follows stops the monitor. If
+the request fails, `urunc` signals the monitor as before. Any other guest, a
+unikernel or a generic container boot on arm64, does not act on the button, so
+its monitor gets the signal.
 
 **Example:**
 
@@ -344,7 +383,9 @@ extra binary is configured as a subsection with its own default values.
 
 #### Supported extra binaries
 
-- `virtiofsd` - vhost-user virtio-fs device backend written in Rust
+- `virtiofsd` - vhost-user virtio-fs device backend written in Rust. For a
+  container that does not run as root, virtiofsd runs as the container user,
+  and the volumes keep their host owners in the guest, as with runc.
 
 #### Extra binaries fields
 
@@ -426,7 +467,7 @@ To create a configuration file, you can:
 
 - **Does not exist**: `urunc` uses default values and logs a warning
 - **Can not be read or decoded** (e.g. no read permission, a syntax error, a table defined twice or a field of the wrong type): every `urunc create` fails with the error, also for the containers that `urunc` hands to `runc`, since the default values would silently replace every field of the file
-- **Contains an invalid path**: a `path`, `socket_path`, `host_libs` or `data_files` field of a monitor, or a `path` or `host_libs` field of an extra binary, that is not absolute and clean makes every `urunc create` fail in the same way
+- **Contains an invalid path**: a `path`, `socket_path`, `host_libs` or `data_files` field of a monitor, a `path` or `host_libs` field of an extra binary, or an entry of `[runtime] annotation_host_dirs`, that is not absolute and clean makes every `urunc create` fail in the same way
 - **Contains the old `data_path` field** in the section of a monitor: every `urunc create` fails in the same way, since `data_path` is replaced by `data_files`
 - **Contains other invalid values**: `urunc` will either use default values for invalid fields, e.g. for a zero `default_vcpus` or an unknown log `level`, or fail to start if critical errors are found
 
@@ -438,6 +479,7 @@ If no configuration file is provided, `urunc` uses these default values:
 [runtime]
 libcontainer = false
 vAccel = false
+annotation_host_dirs = ["/opt/urunc/share/guest"]
 
 [log]
 level = "info"

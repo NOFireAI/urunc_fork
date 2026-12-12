@@ -22,7 +22,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
@@ -54,9 +56,143 @@ func TestSpawnProcessMissingInterpreter(t *testing.T) {
 	err = os.Chmod(bin, 0o700)
 	require.NoError(t, err)
 
-	err = spawnProcess([]string{bin})
+	_, err = spawnProcess([]string{bin}, nil)
 	assert.ErrorIs(t, err, unix.ENOENT)
 	assert.ErrorContains(t, err, "needs its libraries in host_libs")
+}
+
+// A PreStartCmd whose vhost-user socket does not appear fails the start, and
+// the processes started up to then, it included, are returned so that the
+// failed start stops them.
+func TestStartPreStartCmdsStoppedOnFailure(t *testing.T) {
+	t.Parallel()
+
+	sock := filepath.Join(t.TempDir(), "vfsd.sock")
+	cmds := [][]string{
+		nil,
+		{"/bin/sleep", "60"},
+		{"/bin/sh", "-c", "exec sleep 60", "--socket-path=" + sock},
+	}
+	procs, err := startPreStartCmds(cmds, specs.User{}, 100*time.Millisecond)
+	require.ErrorContains(t, err, "did not appear")
+	require.Len(t, procs, 2)
+	for _, p := range procs {
+		require.NoError(t, p.Signal(syscall.Signal(0)), "process %d is not running", p.Pid)
+	}
+
+	stopProcesses(procs)
+	for _, p := range procs {
+		assert.ErrorIs(t, p.Signal(syscall.Signal(0)), os.ErrProcessDone, "process %d was not stopped", p.Pid)
+	}
+	// Stopping them again is harmless.
+	stopProcesses(procs)
+}
+
+// virtiofsd runs as root only for a root container. For a non-root one it runs
+// as the container user, or as the host owner the container user is mapped
+// onto.
+func TestPreStartCredential(t *testing.T) {
+	t.Parallel()
+
+	vfsd := []string{"/usr/libexec/virtiofsd", "--socket-path=/tmp/vhostqemu", "--shared-dir", "/rootfs"}
+	user := specs.User{UID: 1000, GID: 1001, AdditionalGids: []uint32{2000}}
+	tests := []struct {
+		name string
+		argv []string
+		user specs.User
+		want *syscall.Credential
+	}{
+		{
+			name: "root container",
+			argv: append(vfsd, "--translate-gid", "map:0:5000:1"),
+			user: specs.User{UID: 0, GID: 1001},
+			want: nil,
+		},
+		{
+			name: "container user",
+			argv: vfsd,
+			user: user,
+			want: &syscall.Credential{Uid: 1000, Gid: 1001, Groups: []uint32{2000}},
+		},
+		{
+			name: "mapped onto the volume owner",
+			argv: append(vfsd, "--translate-uid", "map:1000:3000:1", "--translate-gid", "map:1001:3001:1"),
+			user: user,
+			want: &syscall.Credential{Uid: 3000, Gid: 3001, Groups: []uint32{2000}},
+		},
+		{
+			name: "uid mapped, gid kept",
+			argv: append(vfsd, "--translate-uid=map:1000:3000:1"),
+			user: user,
+			want: &syscall.Credential{Uid: 3000, Gid: 1001, Groups: []uint32{2000}},
+		},
+		{
+			name: "map of a range",
+			argv: append(vfsd, "--translate-uid", "map:900:9000:200"),
+			user: user,
+			want: &syscall.Credential{Uid: 9100, Gid: 1001, Groups: []uint32{2000}},
+		},
+		{
+			name: "a range past the last id maps nothing there",
+			argv: append(vfsd, "--translate-uid", "map:900:4294967200:200"),
+			user: user,
+			want: &syscall.Credential{Uid: 1000, Gid: 1001, Groups: []uint32{2000}},
+		},
+		{
+			name: "other translations and other ids are not the identity",
+			argv: append(vfsd, "--translate-uid", "squash-guest:0:3000:65536", "--translate-uid", "map:5:6:1", "--translate-gid", "map:bad"),
+			user: user,
+			want: &syscall.Credential{Uid: 1000, Gid: 1001, Groups: []uint32{2000}},
+		},
+		{
+			name: "no command",
+			argv: nil,
+			user: specs.User{UID: 1000, GID: 1000},
+			want: &syscall.Credential{Uid: 1000, Gid: 1000, Groups: []uint32{}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := preStartCredential(tc.argv, tc.user)
+			if tc.want == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want.Uid, got.Uid)
+			assert.Equal(t, tc.want.Gid, got.Gid)
+			assert.ElementsMatch(t, tc.want.Groups, got.Groups)
+		})
+	}
+}
+
+// spawnProcess runs the command as the credential it gets, and not as root.
+// The test needs root to switch identities.
+func TestSpawnProcessCredential(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("needs root to switch identities")
+	}
+	// t.TempDir is under a directory only root can search.
+	dir, err := os.MkdirTemp("", "spawn-credential")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	require.NoError(t, os.Chmod(dir, 0o777))
+	out := filepath.Join(dir, "id")
+	cred := preStartCredential(nil, specs.User{UID: 4321, GID: 4322, AdditionalGids: []uint32{4323}})
+
+	_, err = spawnProcess([]string{"/bin/sh", "-c", "echo $(id -u) $(id -g) $(id -G) > " + out + ".tmp && mv " + out + ".tmp " + out}, cred)
+	require.NoError(t, err)
+
+	var data []byte
+	require.Eventually(t, func() bool {
+		data, err = os.ReadFile(out)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, "4321 4322 4322 4323", strings.TrimSpace(string(data)))
+	var st unix.Stat_t
+	require.NoError(t, unix.Stat(out, &st))
+	assert.Equal(t, uint32(4321), st.Uid, "the file is not root's")
 }
 
 func TestWritePidFile(t *testing.T) {

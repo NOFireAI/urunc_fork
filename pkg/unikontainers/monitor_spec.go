@@ -23,6 +23,7 @@ import (
 	securejoin "github.com/cyphar/filepath-securejoin"
 	"github.com/opencontainers/runtime-spec/specs-go"
 
+	"github.com/urunc-dev/urunc/pkg/unikontainers/hypervisors"
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 )
 
@@ -75,6 +76,21 @@ func (u *Unikontainer) writeMonitorSpec(rootfsParams types.RootfsParams, monRes 
 	err = os.WriteFile(path, data, 0o600)
 	if err != nil {
 		return fmt.Errorf("could not write the monitor spec: %w", err)
+	}
+
+	// The monitor runs with the container's capabilities only, so it can
+	// give its socket directory to the container user only when the
+	// container has CAP_CHOWN. Make the directory for it now, as root.
+	vmmType := hypervisors.VmmType(mSpec.MonitorType)
+	if !needsMonitorSockDir(vmmType, mSpec.ExecArgs, true) {
+		return nil
+	}
+	vmm, err := hypervisors.NewVMM(vmmType, u.UruncCfg.Monitors)
+	if err != nil {
+		return err
+	}
+	if needsMonitorSockDir(vmmType, mSpec.ExecArgs, vmm.SupportsControlSocket()) {
+		return prepareMonitorSockDir(rootfsParams.MonRootfs, mSpec.User)
 	}
 
 	return nil

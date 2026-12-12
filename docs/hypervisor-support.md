@@ -182,6 +182,12 @@ minimal overhead.
 
 Cloud Hypervisor can be installed by downloading a pre-built binary from the
 [releases page](https://github.com/cloud-hypervisor/cloud-hypervisor/releases).
+On Cloud Hypervisor v51.0 or newer, `urunc` names the image type of every
+disk (`image_type=raw`), so a guest that writes a qcow2 header to its disk does
+not change how the disk is opened. Older versions reject the parameter, and
+`urunc` passes their disks without it, as they detect the type. The
+`overlay-block` root mode, whose upper disk the guest writes, needs v51.0 or
+newer, and `urunc` refuses it on an older Cloud Hypervisor.
 
 /// tab | x86_64
 

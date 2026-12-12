@@ -27,7 +27,6 @@ const (
 	FreeBSDUnikernel string = "freebsd"
 	netStartMarker   string = "UNS" // Net configuration start marker
 	netEndMarker     string = "UNE" // Net configuration end marker
-	paddingMarker    string = "PAD" // Padding bytes
 	freebsdRootBlock string = "/dev/vtbd0"
 	// blockSectorSize is the granularity at which a raw file is exposed by
 	// the monitor as a virtio-blk device. Firecracker silently hides a trailing
@@ -196,23 +195,7 @@ func (f *FreeBSD) MonitorCli() types.MonitorCliArgs {
 }
 
 func (f *FreeBSD) Init(data types.UnikernelParams) error {
-	// if Mask is empty, there is no network
-	if data.Net.Mask != "" {
-		f.Net.Address = data.Net.IP
-		f.Net.Gateway = data.Net.Gateway
-		f.Net.Mask = data.Net.Mask
-	}
-	f.Block = data.Block
-	f.Env = data.EnvVars
-	f.WithUrunit = usesUrunit(data.CmdLine)
-	// init_path is the first command token verbatim
-	if len(data.CmdLine) > 0 {
-		f.InitPath = data.CmdLine[0]
-		f.Command = data.CmdLine[1:]
-	}
-	f.Monitor = data.Monitor
-	f.ProcConfig = data.ProcConf
-	f.RootFsType = data.Rootfs.Type
+	f.configure(data)
 	switch f.RootFsType {
 	case "block":
 		f.BlockFsType = freeBSDufs
@@ -236,6 +219,28 @@ func (f *FreeBSD) Init(data types.UnikernelParams) error {
 	return nil
 }
 
+// configure sets up the guest's process, network and block devices from data
+// without writing anything.
+func (f *FreeBSD) configure(data types.UnikernelParams) {
+	// if Mask is empty, there is no network
+	if data.Net.Mask != "" {
+		f.Net.Address = data.Net.IP
+		f.Net.Gateway = data.Net.Gateway
+		f.Net.Mask = data.Net.Mask
+	}
+	f.Block = data.Block
+	f.Env = data.EnvVars
+	f.WithUrunit = usesUrunit(data.CmdLine)
+	// init_path is the first command token verbatim
+	if len(data.CmdLine) > 0 {
+		f.InitPath = data.CmdLine[0]
+		f.Command = data.CmdLine[1:]
+	}
+	f.Monitor = data.Monitor
+	f.ProcConfig = data.ProcConf
+	f.RootFsType = data.Rootfs.Type
+}
+
 // usesUrunit reports whether the entrypoint of the container was urunit.
 // It does that simply checking if the command to execute is urunit.
 func usesUrunit(cmdLine []string) bool {
@@ -253,8 +258,11 @@ func qemuMMIOBlock(id string, path string) []string {
 // rootfs at urunitConfPath. The monitor exposes that file to the guest as a
 // raw virtio-blk device.
 func (f *FreeBSD) setupUrunitConfig() error {
-	urunitConfig := f.buildUrunitConfig()
-	err := createFile(urunitConfPath, urunitConfig)
+	urunitConfig, err := f.buildUrunitConfig()
+	if err != nil {
+		return fmt.Errorf("failed to setup urunit config: %w", err)
+	}
+	err = createFile(urunitConfPath, urunitConfig)
 	if err != nil {
 		return fmt.Errorf("failed to setup urunit config: %w", err)
 	}
@@ -265,78 +273,30 @@ func (f *FreeBSD) setupUrunitConfig() error {
 // Linux guests it also carries the application command (ARC/ARV, since the
 // FreeBSD kernel starts init without arguments) and the network configuration
 // (UNS/UNE, since FreeBSD has no ip= boot parameter). The result is padded to
-// a multiple of the sector size, as it is exposed as a raw block device.
-func (f *FreeBSD) buildUrunitConfig() string {
-	// Format: UES\n<env1>\n<env2>\n...\nUEE\n
-	var sb strings.Builder
-	sb.WriteString(envStartMarker)
-	sb.WriteString("\n")
-	if len(f.Env) > 0 {
-		sb.WriteString(strings.Join(f.Env, "\n"))
-		sb.WriteString("\n")
+// a multiple of the sector size, as it is exposed as a raw block device. The
+// image brings its own urunit, so the records end with new lines, which every
+// urunit reads. It fails for a value that can not be written as a single
+// record (see urunitConfig.value).
+func (f *FreeBSD) buildUrunitConfig() (string, error) {
+	c := newUrunitConfig(urunitLineRecords)
+	c.envs(f.Env)
+	c.record(lpcStartMarker)
+	c.record("UID:", strconv.FormatUint(uint64(f.ProcConfig.UID), 10))
+	c.record("GID:", strconv.FormatUint(uint64(f.ProcConfig.GID), 10))
+	c.value("the working directory", "WD:", f.ProcConfig.WorkDir)
+	c.record("ARC:", strconv.Itoa(len(f.Command)))
+	for _, arg := range f.Command {
+		c.value("an argument", "ARV:", arg)
 	}
-	sb.WriteString(envEndMarker)
-	sb.WriteString("\n")
-	sb.WriteString(lpcStartMarker)
-	sb.WriteString("\n")
-	sb.WriteString("UID:")
-	sb.WriteString(strconv.FormatUint(uint64(f.ProcConfig.UID), 10))
-	sb.WriteString("\n")
-	sb.WriteString("GID:")
-	sb.WriteString(strconv.FormatUint(uint64(f.ProcConfig.GID), 10))
-	sb.WriteString("\n")
-	sb.WriteString("WD:")
-	sb.WriteString(f.ProcConfig.WorkDir)
-	sb.WriteString("\n")
-	sb.WriteString("ARC:")
-	sb.WriteString(strconv.FormatUint(uint64(len(f.Command)), 10))
-	sb.WriteString("\n")
-	for _, c := range f.Command {
-		sb.WriteString("ARV:")
-		sb.WriteString(c)
-		sb.WriteString("\n")
-	}
-	sb.WriteString(lpcEndMarker)
-	sb.WriteString("\n")
-	sb.WriteString(blkStartMarker)
-	sb.WriteString("\n")
-	for _, b := range f.Block {
-		if b.ID == "rootfs" {
-			continue
-		}
-		sb.WriteString("ID:")
-		if f.Monitor == "firecracker" {
-			sb.WriteString("FC")
-		}
-		sb.WriteString(b.ID)
-		sb.WriteString("\n")
-		sb.WriteString("MP:")
-		sb.WriteString(b.MountPoint)
-		sb.WriteString("\n")
-	}
-	sb.WriteString(blkEndMarker)
-	sb.WriteString("\n")
-	sb.WriteString(netStartMarker)
-	sb.WriteString("\n")
-	sb.WriteString("IP:")
-	sb.WriteString(f.Net.Address)
-	sb.WriteString("\n")
-	sb.WriteString("GW:")
-	sb.WriteString(f.Net.Gateway)
-	sb.WriteString("\n")
-	sb.WriteString("MSK:")
-	sb.WriteString(f.Net.Mask)
-	sb.WriteString("\n")
-	sb.WriteString(netEndMarker)
-	sb.WriteString("\n")
-	// Pad to a whole number of sectors. The PAD line marks the end of the
-	// configuration for readers; the remaining bytes are newlines.
-	sb.WriteString(paddingMarker)
-	sb.WriteString("\n")
-	for sb.Len()%blockSectorSize != 0 {
-		sb.WriteString("\n")
-	}
-	return sb.String()
+	c.record(lpcEndMarker)
+	c.blocks(f.Block, f.Monitor)
+	c.record(netStartMarker)
+	c.record("IP:", f.Net.Address)
+	c.record("GW:", f.Net.Gateway)
+	c.record("MSK:", f.Net.Mask)
+	c.record(netEndMarker)
+	c.padTo(blockSectorSize)
+	return c.String(), c.err
 }
 
 func newFreeBSD() *FreeBSD {

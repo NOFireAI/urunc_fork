@@ -119,6 +119,50 @@ func TestQemuBuildExecCmd(t *testing.T) {
 			mustNotContain: []string{"-qmp"},
 		},
 		{
+			// A guest cmdline that selects hvc0 gets a virtio console
+			// instead of the emulated UART on stdio.
+			name: "hvc0 guest console renders virtio console instead of UART",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       "console=hvc0 8250.nr_uarts=0 root=/dev/vda rw " + testCommand,
+			},
+			unikernel: &fakeUnikernel{},
+			mustContain: []string{
+				"-chardev stdio,id=urunc-console,signal=off",
+				"-device virtio-serial-pci",
+				"-device virtconsole,chardev=urunc-console",
+			},
+			mustNotContain: []string{
+				"-serial stdio",
+			},
+		},
+		{
+			// A guest on its UART keeps -serial stdio, even when the init's
+			// arguments after "--" name hvc0.
+			name: "ttyS0 guest console keeps the UART on stdio",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       "panic=-1 console=ttyS0 root=/dev/vda rw init=/bin/echo -- console=hvc0",
+			},
+			unikernel:      &fakeUnikernel{},
+			mustContain:    []string{"-serial stdio"},
+			mustNotContain: []string{"virtconsole", "virtio-serial-pci", "-chardev stdio"},
+		},
+		{
+			// The exec agent rides vsock: the CID gives the guest a vhost-vsock
+			// device even without vAccel.
+			name: "AgentVsockCID renders a vhost-vsock device",
+			args: types.ExecArgs{
+				UnikernelPath: testKernelPath,
+				Command:       testCommand,
+				AgentVsockCID: 42,
+			},
+			unikernel: &fakeUnikernel{},
+			mustContain: []string{
+				"-device vhost-vsock-pci,id=vhost-vsock-pci0,guest-cid=42",
+			},
+		},
+		{
 			name: "custom MemSizeB renders -m in MB",
 			args: types.ExecArgs{
 				UnikernelPath: testKernelPath,
@@ -371,4 +415,72 @@ func TestQemuGuestCommandIsASingleAppendValue(t *testing.T) {
 	assert.Equal(t, "-append", got[len(got)-2])
 	assert.Equal(t, "console=ttyS0 root=/dev/vda", got[len(got)-1],
 		"qemu must receive the guest cmdline as a single element")
+}
+
+// TestQemuBuildExecCmdLinuxGolden pins the whole argv of the Linux/KVM
+// backend for a guest with every Linux feature at once: a QMP socket, a
+// virtio console, a tap device, a block device, an initrd, virtiofs, an
+// extra initrd and the agent's vsock device.
+func TestQemuBuildExecCmdLinuxGolden(t *testing.T) {
+	t.Parallel()
+
+	q := &Qemu{binary: QemuBinary, binaryPath: testQemuBinary, vhost: true}
+	got, err := q.BuildExecCmd(types.ExecArgs{
+		ContainerID:   "golden",
+		UnikernelPath: testKernelPath,
+		InitrdPath:    "/rootfs/initrd.img",
+		Command:       "console=hvc0 8250.nr_uarts=0 root=/dev/vda rw",
+		MemSizeB:      512 * 1000 * 1000,
+		VCPUs:         2,
+		Seccomp:       true,
+		SocketPath:    "/run/urunc/golden.sock",
+		AgentVsockCID: 7,
+		Net:           types.NetDevParams{TapDev: "tap0_urunc", MAC: "52:54:00:12:34:56", MTU: 1500},
+		Sharedfs:      types.SharedfsParams{Type: "virtiofs", Path: "/srv/share"},
+	}, &fakeUnikernel{
+		blockCli:   []types.MonitorBlockArgs{{ID: "data0", Path: "/disks/data0.img"}},
+		monitorCli: types.MonitorCliArgs{ExtraInitrd: "/urunit.conf", OtherArgs: []string{"-no-reboot"}},
+	})
+	assert.NoError(t, err)
+
+	machine := []string{}
+	netDev := "virtio-net-pci"
+	if runtime.GOARCH == "arm64" {
+		machine = []string{"-M", "virt"}
+		netDev = "virtio-net-device"
+	}
+	want := []string{
+		testQemuBinary,
+		"-m", "512M",
+		"-L", "/usr/share/qemu",
+		"-cpu", "host",
+		"-enable-kvm",
+		"-display", "none",
+		"-vga", "none",
+		"-monitor", "null",
+		"-qmp", "unix:/run/urunc/golden.sock,server=on,wait=off",
+		"-chardev", "stdio,id=urunc-console,signal=off",
+		"-device", "virtio-serial-pci",
+		"-device", "virtconsole,chardev=urunc-console",
+		"-smp", "2",
+		"--sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+	}
+	want = append(want, machine...)
+	want = append(want,
+		"-kernel", testKernelPath,
+		"-netdev", "tap,id=net0,script=no,downscript=no,ifname=tap0_urunc,vhost=on",
+		"-device", netDev+",netdev=net0,host_mtu=1500,mac=52:54:00:12:34:56",
+		"-device", "virtio-blk-pci,serial=data0,drive=data0,scsi=off",
+		"-drive", "format=raw,if=none,id=data0,file=/disks/data0.img",
+		"-initrd", "/rootfs/initrd.img",
+		"-object", "memory-backend-file,id=mem,size=512M,mem-path=/tmp,share=on",
+		"-numa", "node,memdev=mem",
+		"-chardev", "socket,id=char0,path=/tmp/vhostqemu",
+		"-device", "vhost-user-fs-pci,queue-size=1024,chardev=char0,tag=fs0",
+		"-initrd", "/urunit.conf",
+		"-no-reboot",
+		"-device", "vhost-vsock-pci,id=vhost-vsock-pci0,guest-cid=7",
+		"-append", "console=hvc0 8250.nr_uarts=0 root=/dev/vda rw",
+	)
+	assert.Equal(t, want, got)
 }

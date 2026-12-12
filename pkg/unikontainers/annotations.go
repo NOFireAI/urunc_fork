@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,6 +51,8 @@ const (
 	annotBlock           = "com.urunc.unikernel.block"
 	annotBlockMntPoint   = "com.urunc.unikernel.blkMntPoint"
 	annotMountRootfs     = "com.urunc.unikernel.mountRootfs"
+	annotBootKernel      = "com.urunc.unikernel.bootKernel"
+	annotBootInitrd      = "com.urunc.unikernel.bootInitrd"
 	annotNetDev          = "com.urunc.unikernel.solo5NetDev"
 	annotBlkDev          = "com.urunc.unikernel.solo5BlkDev"
 	annotVAccel          = "com.urunc.unikernel.vAccel"
@@ -61,6 +64,10 @@ const (
 const (
 	annotCRICntrName  = "io.kubernetes.cri.container-name"
 	criQueueProxyCntr = "queue-proxy"
+
+	annotCRICntrType  = "io.kubernetes.cri.container-type"
+	annotCRIOCntrType = "io.kubernetes.cri-o.ContainerType"
+	criSandboxCntr    = "sandbox"
 	criUserCntr       = "user-container"
 )
 
@@ -117,6 +124,12 @@ type UnikernelConfig struct {
 	// through the annotations of the spec.
 	VAccel     string `json:"-"`
 	RPCAddress string `json:"-"`
+	// BootKernel and BootInitrd select a generic container boot: an unmodified
+	// OCI image, which ships no unikernel of its own, is booted with a host
+	// kernel and a host boot initrd. Both are absolute host paths and, like the
+	// vAccel annotations, come only from the spec and never from urunc.json.
+	BootKernel string `json:"-"`
+	BootInitrd string `json:"-"`
 }
 
 // solo5DevNameRe constrains the valid values of a network or block device
@@ -128,6 +141,15 @@ var solo5DevNameRe = regexp.MustCompile(`^[A-Za-z0-9]{1,67}$`)
 var hyperlightPortsRe = regexp.MustCompile(`^[0-9]{1,5}(-[0-9]{1,5})?(,[0-9]{1,5}(-[0-9]{1,5})?)*$`)
 
 var ErrNotUnikernel = errors.New("this is not a urunc container")
+
+// isCRISandbox reports whether the annotations describe a Kubernetes pod's
+// sandbox (pause) container. containerd copies the pod annotations it is told
+// to pass through (pod_annotations) into the sandbox's spec as well as into
+// each container's, so a sandbox can carry the boot annotations meant for the
+// pod's containers. It stays a plain container either way.
+func isCRISandbox(a map[string]string) bool {
+	return a[annotCRICntrType] == criSandboxCntr || a[annotCRIOCntrType] == criSandboxCntr
+}
 
 // validate checks if the mandatory configuration fields are present. It
 // expects decoded values: the annotations of the spec as the shim hands them
@@ -141,11 +163,19 @@ func (c *UnikernelConfig) validate() error {
 	}
 	// The unikernel binary is what a monitor boots, so an image cannot do
 	// without one. hyperlight-unikraft is the exception: hluk embeds a
-	// kernel and takes the binary only as the kernel to boot instead.
-	if c.UnikernelBinary == "" && hypervisors.VmmType(c.Hypervisor) != hypervisors.HyperlightVmm {
+	// kernel and takes the binary only as the kernel to boot instead. A
+	// generic container boot takes its kernel from the bootKernel annotation.
+	if c.UnikernelBinary == "" && hypervisors.VmmType(c.Hypervisor) != hypervisors.HyperlightVmm && !c.hasContainerBoot() {
 		return fmt.Errorf("unikernel configuration is missing mandatory field: %s", annotBinary)
 	}
 	return nil
+}
+
+// hasContainerBoot reports whether the config asks for a generic container
+// boot, i.e. at least one of the boot annotations is set. validateValues checks
+// that both are set.
+func (c *UnikernelConfig) hasContainerBoot() bool {
+	return c.BootKernel != "" || c.BootInitrd != ""
 }
 
 // GetUnikernelConfig tries to get the Unikernel config from the bundle annotations.
@@ -201,6 +231,11 @@ func GetUnikernelConfig(bundleDir string, spec *specs.Spec) (*UnikernelConfig, e
 	if ports := spec.Annotations[annotHyperlightPorts]; ports != "" {
 		jsonConf.HyperlightPorts = ports
 	}
+	// The boot annotations are host paths and therefore runtime specific too.
+	// Carry them so that validateValues can reject them for an image that also
+	// ships its own unikernel through urunc.json.
+	jsonConf.BootKernel = spec.Annotations[annotBootKernel]
+	jsonConf.BootInitrd = spec.Annotations[annotBootInitrd]
 
 	return jsonConf, nil
 }
@@ -216,11 +251,33 @@ func getConfigFromSpec(spec *specs.Spec) *UnikernelConfig {
 	block := spec.Annotations[annotBlock]
 	blkMntPoint := spec.Annotations[annotBlockMntPoint]
 	MountRootfs := spec.Annotations[annotMountRootfs]
+	bootKernel := spec.Annotations[annotBootKernel]
+	bootInitrd := spec.Annotations[annotBootInitrd]
 	netDev := spec.Annotations[annotNetDev]
 	blkDev := spec.Annotations[annotBlkDev]
 	hyperlightPorts := spec.Annotations[annotHyperlightPorts]
 	vAccel := spec.Annotations[annotVAccel]
 	rpcAddress := spec.Annotations[annotRPCAddress]
+	// Generic container boot: the image ships no unikernel, so the host kernel
+	// and boot initrd stand in for it. The rest of the contract is the same for
+	// every such image (a Linux guest on qemu, booting from its own rootfs
+	// shared into the guest), so default it here instead of requiring every
+	// caller to spell it out. Explicit annotations still win and are validated
+	// against that contract in validateValues. A single boot annotation counts
+	// too, so that a half-specified boot is rejected there with a clear error
+	// instead of falling through as a non-urunc container that then runs
+	// natively.
+	if bootKernel != "" || bootInitrd != "" {
+		if unikernelType == "" {
+			unikernelType = unikernels.LinuxUnikernel
+		}
+		if hypervisor == "" {
+			hypervisor = string(hypervisors.QemuVmm)
+		}
+		if MountRootfs == "" {
+			MountRootfs = "true"
+		}
+	}
 	uniklog.WithFields(logrus.Fields{
 		"unikernelType":    unikernelType,
 		"unikernelVersion": unikernelVersion,
@@ -231,6 +288,8 @@ func getConfigFromSpec(spec *specs.Spec) *UnikernelConfig {
 		"block":            block,
 		"blkMntPoint":      blkMntPoint,
 		"mountRootfs":      MountRootfs,
+		"bootKernel":       bootKernel,
+		"bootInitrd":       bootInitrd,
 		"netDev":           netDev,
 		"blkDev":           blkDev,
 		"hyperlightPorts":  hyperlightPorts,
@@ -248,6 +307,8 @@ func getConfigFromSpec(spec *specs.Spec) *UnikernelConfig {
 		Block:            block,
 		BlkMntPoint:      blkMntPoint,
 		MountRootfs:      MountRootfs,
+		BootKernel:       bootKernel,
+		BootInitrd:       bootInitrd,
 		NetDev:           netDev,
 		BlkDev:           blkDev,
 		HyperlightPorts:  hyperlightPorts,
@@ -450,6 +511,12 @@ func (c *UnikernelConfig) Map() map[string]string {
 	if c.RPCAddress != "" {
 		myMap[annotRPCAddress] = c.RPCAddress
 	}
+	if c.BootKernel != "" {
+		myMap[annotBootKernel] = c.BootKernel
+	}
+	if c.BootInitrd != "" {
+		myMap[annotBootInitrd] = c.BootInitrd
+	}
 
 	return myMap
 }
@@ -529,6 +596,11 @@ func (c *UnikernelConfig) validateValues() error {
 		return err
 	}
 
+	err = c.validateContainerBoot()
+	if err != nil {
+		return err
+	}
+
 	if c.VAccel == "" {
 		if c.RPCAddress != "" {
 			return fmt.Errorf("%s is set, but %s is not", annotRPCAddress, annotVAccel)
@@ -559,6 +631,136 @@ func (c *UnikernelConfig) validateValues() error {
 	}
 
 	return nil
+}
+
+// validateContainerBoot checks the generic container boot annotations. Both
+// must be set together, each must be a clean absolute host path, and the rest
+// of the configuration must describe the only supported shape of such a boot:
+// a Linux guest on qemu that boots from the container rootfs shared into the
+// guest, with no unikernel, initrd or block image coming from the image itself.
+func (c *UnikernelConfig) validateContainerBoot() error {
+	if !c.hasContainerBoot() {
+		return nil
+	}
+
+	if c.BootKernel == "" || c.BootInitrd == "" {
+		return fmt.Errorf("%s and %s must be set together", annotBootKernel, annotBootInitrd)
+	}
+
+	err := validateAnnotationHostPath(annotBootKernel, c.BootKernel)
+	if err != nil {
+		return err
+	}
+
+	err = validateAnnotationHostPath(annotBootInitrd, c.BootInitrd)
+	if err != nil {
+		return err
+	}
+
+	if c.UnikernelType != unikernels.LinuxUnikernel {
+		return fmt.Errorf("%s requires %s to be %q, got %q", annotBootKernel, annotType, unikernels.LinuxUnikernel, c.UnikernelType)
+	}
+
+	// A generic container boot shares the image rootfs into the guest: over a
+	// shared filesystem on qemu, cloud-hypervisor and hvi, or as a block device
+	// on firecracker (which has no shared-fs) and, with the devmapper
+	// snapshotter, on cloud-hypervisor and hvi. All boot the host kernel and
+	// initrd. Other monitors do not support a Linux guest and are already
+	// rejected by the guest/monitor pair check above.
+	switch hypervisors.VmmType(c.Hypervisor) {
+	case hypervisors.QemuVmm, hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm:
+	default:
+		return fmt.Errorf("%s requires %s to be one of %q, %q or %q, got %q", annotBootKernel, annotHypervisor,
+			hypervisors.QemuVmm, hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm,
+			c.Hypervisor)
+	}
+
+	if c.UnikernelBinary != "" {
+		return fmt.Errorf("%s and %s are mutually exclusive: the kernel comes from the host", annotBootKernel, annotBinary)
+	}
+
+	if c.Initrd != "" {
+		return fmt.Errorf("%s and %s are mutually exclusive: the initrd comes from the host", annotBootInitrd, annotInitrd)
+	}
+
+	if c.Block != "" {
+		return fmt.Errorf("%s does not support a block image from %s", annotBootKernel, annotBlock)
+	}
+
+	// MountRootfs was already parsed above; a generic boot has no other rootfs
+	// to offer the guest than the container's own.
+	mountRootfs, _ := strconv.ParseBool(c.MountRootfs)
+	if !mountRootfs {
+		return fmt.Errorf("%s requires %s to be true", annotBootKernel, annotMountRootfs)
+	}
+
+	return nil
+}
+
+// validateAnnotationHostPath verifies that val is a clean, absolute path in the
+// host, with the same plain character set as every other path annotation.
+func validateAnnotationHostPath(key string, val string) error {
+	err := validateAnnotationPathClean(key, val, true)
+	if err != nil {
+		return err
+	}
+
+	if !filepath.IsAbs(val) {
+		return fmt.Errorf("%s must be an absolute host path, got %q", key, val)
+	}
+
+	return nil
+}
+
+// checkHostPathsAllowed returns an error unless every host path annotation
+// that is set (bootKernel and bootInitrd) names a file under one of
+// dirs, the [runtime] annotation_host_dirs of the urunc configuration.
+//
+// The annotations come from whoever creates the container, and in Kubernetes
+// that is the pod author whenever containerd forwards the pod's
+// com.urunc.unikernel.* annotations. urunc reads the kernel and the initrd as
+// root and hands them to the guest, so without this check a pod could boot any
+// host file as its initrd.
+//
+// The path and every directory are resolved with their symlinks first, so a
+// symlink under an allowed directory that points out of it is refused, and a
+// directory that does not exist allows nothing. validateValues has already
+// refused a path that is relative or not clean, ".." included.
+func (c *UnikernelConfig) checkHostPathsAllowed(dirs []string) error {
+	var resolvedDirs []string
+	for _, dir := range dirs {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			continue
+		}
+		resolvedDirs = append(resolvedDirs, resolved)
+	}
+	for _, a := range []struct{ key, path string }{
+		{annotBootKernel, c.BootKernel},
+		{annotBootInitrd, c.BootInitrd},
+	} {
+		if a.path == "" {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(a.path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", a.key, err)
+		}
+		if !slices.ContainsFunc(resolvedDirs, func(dir string) bool { return pathUnder(resolved, dir) }) {
+			return fmt.Errorf("%s %q (%q) is not under a directory of [runtime] annotation_host_dirs %q of the urunc configuration",
+				a.key, a.path, resolved, dirs)
+		}
+	}
+	return nil
+}
+
+// pathUnder reports whether the clean absolute path is dir or under it.
+func pathUnder(path, dir string) bool {
+	if dir == "/" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(path, dir)
+	return ok && (rest == "" || rest[0] == '/')
 }
 
 // validateSolo5DevName verifies that val is a valid Solo5 network or block

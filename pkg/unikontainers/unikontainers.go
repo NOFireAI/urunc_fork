@@ -26,8 +26,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/urunc-dev/urunc/internal/constants"
 	"github.com/urunc-dev/urunc/pkg/network"
@@ -38,6 +40,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
+	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
 	m "github.com/urunc-dev/urunc/internal/metrics"
@@ -51,9 +54,14 @@ const (
 	libcontainerDirName string = "libcontainer"
 )
 
+// vhostVsockDevice is the host device qemu opens to back the guest's
+// vhost-vsock device, which carries the exec agent's transport.
+const vhostVsockDevice = "/dev/vhost-vsock"
+
 var uniklog = logrus.WithField("subsystem", "unikontainers")
 
 var ErrQueueProxy = errors.New("this is a queue proxy container")
+
 var ErrNotExistingNS = errors.New("the namespace does not exist")
 
 // Unikontainer holds the data necessary to create, manage and delete unikernel containers
@@ -91,6 +99,9 @@ func New(bundlePath string, containerID string, rootDir string, cfg *UruncConfig
 		}
 		return nil, ErrQueueProxy
 	}
+	if isCRISandbox(spec.Annotations) {
+		return nil, ErrNotUnikernel
+	}
 
 	config, err := GetUnikernelConfig(bundlePath, spec)
 	if err != nil {
@@ -104,6 +115,12 @@ func New(bundlePath string, containerID string, rootDir string, cfg *UruncConfig
 	// Otherwise fail execution.
 	if config.VAccel != "" && !cfg.Runtime.VAccel {
 		return nil, fmt.Errorf("%s is set, but vAccel is disabled in the urunc configuration ([runtime] vAccel)", annotVAccel)
+	}
+	// A pod author can set the host path annotations too, so each must name
+	// a file under a directory the operator allows.
+	err = config.checkHostPathsAllowed(cfg.Runtime.AnnotationHostDirs)
+	if err != nil {
+		return nil, err
 	}
 
 	uniklog.Debugf("libcontainer runtime enabled: %t", cfg.Runtime.Libcontainer)
@@ -219,21 +236,39 @@ func (u *Unikontainer) InitialSetup() error {
 		return err
 	}
 
-	// Collect the resources of the monitor before preSetup changes the host,
-	// so that a bad configuration fails early. The monitor rootfs also needs
-	// the host libraries of the extra binaries. They are added to a copy of
-	// the monitor's configuration, which is not stored.
+	// The monitor rootfs also needs the host libraries of the extra binaries.
+	// They are added to a copy of the monitor's configuration, which is not
+	// stored.
 	monRootfsCfg := monCfg
 	monRootfsCfg.HostLibs = monitorHostLibs(u.UruncCfg, vmmType, rootfsParams.Type)
-	monRes, err := getMonitorResources(rfsBuilder, vmm, hypervisors.VmmType(vmmType), monRootfsCfg, u.Spec.Mounts)
+	tuntap := vmm.UsesTUNTAP()
+	collect := func() (monitorResources, error) {
+		res, err := getMonitorResources(rfsBuilder, vmm, hypervisors.VmmType(vmmType), monRootfsCfg, u.Spec.Mounts, tuntap)
+		if err != nil {
+			return res, err
+		}
+		res.Rootfs = rootfsParams
+		return res, nil
+	}
+
+	// Collect the resources of the monitor before preSetup changes the host,
+	// so that a bad configuration fails early.
+	_, err = collect()
 	if err != nil {
 		return err
 	}
-	monRes.Rootfs = rootfsParams
 
 	err = rfsBuilder.preSetup()
 	if err != nil {
 		return fmt.Errorf("pre setup step for rootfs failed: %w", err)
+	}
+
+	// The mounts of some rootfs name what preSetup creates, e.g. the disk
+	// images of an overlay-block rootfs, which do not exist before it. So
+	// the resources the monitor gets are the ones collected after it.
+	monRes, err := collect()
+	if err != nil {
+		return err
 	}
 
 	// preSetup copies the file mounts of the container, which might be in a
@@ -244,6 +279,14 @@ func (u *Unikontainer) InitialSetup() error {
 	}
 	monRes.BlockArgs = blockArgs
 	monRes.Devices = append(monRes.Devices, blockDevs...)
+
+	if u.isContainerBoot() {
+		agentDevs, err := agentHostDevices(hypervisors.VmmType(vmmType), deviceFromHost)
+		if err != nil {
+			return err
+		}
+		monRes.Devices = append(monRes.Devices, agentDevs...)
+	}
 
 	err = rfsBuilder.postSetup()
 	if err != nil {
@@ -375,77 +418,6 @@ func SetupNet(tuntap bool, networkType string, uid, gid uint32) (types.NetDevPar
 	return netArgs, nil
 }
 
-// chooseRootfs determines the best rootfs configuration based on available options
-// Priority order:
-//  1. Initrd (if specified)
-//  2. Explicit block device annotation (if mounted at /)
-//  3. Container rootfs as block device (if MountRootfs=true and supported)
-//  4. Container rootfs as shared-fs: virtiofs > 9pfs (if MountRootfs=true and supported)
-//  5. No rootfs
-func ChooseRootfs(bundle, specRoot string, annot map[string]string, cfg *UruncConfig) (types.RootfsParams, error) {
-	bundleDir := filepath.Clean(bundle)
-	rootfsDir := filepath.Clean(specRoot)
-	rootfsDir, err := resolveAgainstBase(bundleDir, rootfsDir)
-	if err != nil {
-		uniklog.Errorf("could not resolve rootfs directory %s: %v", rootfsDir, err)
-		return types.RootfsParams{}, err
-	}
-
-	if cfg == nil {
-		return types.RootfsParams{}, fmt.Errorf("urunc config is required for guest rootfs selection")
-	}
-
-	unikernelType := annot[annotType]
-	unikernel, err := unikernels.New(unikernelType)
-	if err != nil {
-		return types.RootfsParams{}, err
-	}
-
-	vmmType := annot[annotHypervisor]
-	vmm, err := hypervisors.NewVMM(hypervisors.VmmType(vmmType), cfg.Monitors)
-	if err != nil {
-		return types.RootfsParams{}, err
-	}
-
-	virtiofsdConfig := cfg.ExtraBins["virtiofsd"]
-
-	selector := &rootfsSelector{
-		bundle:     bundleDir,
-		cntrRootfs: rootfsDir,
-		annot:      annot,
-		unikernel:  unikernel,
-		vmm:        vmm,
-		vfsdPath:   virtiofsdConfig.Path,
-	}
-
-	// Priority 1: Initrd
-	result, ok := selector.tryInitrd()
-	if ok {
-		return switchMonRootfs(result, bundleDir), nil
-	}
-
-	// Priority 2: Explicit block annotation
-	result, ok = selector.tryExplicitBlock()
-	if ok {
-		return switchMonRootfs(result, bundleDir), nil
-	}
-
-	// Priority 3 & 4: Container rootfs (block or shared-fs)
-	result, ok = selector.tryContainerRootfs()
-	if ok {
-		return switchMonRootfs(result, bundleDir), nil
-	}
-
-	if selector.shouldMountContainerRootfs() {
-		return types.RootfsParams{}, fmt.Errorf("can not use the container rootfs as the sandbox's guest rootfs through block or shared-fs")
-	}
-
-	uniklog.Info("no rootfs configured for guest")
-
-	result = newRootfsResult("", "", selector.cntrRootfs)
-	return switchMonRootfs(result, bundleDir), nil
-}
-
 // monitorHostLibs returns the host libraries of the monitor rootfs. They are
 // the ones of the monitor and, for a virtiofs rootfs, the ones of virtiofsd,
 // which runs there too.
@@ -459,8 +431,9 @@ func monitorHostLibs(cfg *UruncConfig, vmmType string, rootfsType string) []stri
 }
 
 // getMonitorResources collects every mount and device required for the monitor's
-// execution environment, apart from the block devices.
-func getMonitorResources(rfs rootfsBuilder, vmm types.VMM, vmmType hypervisors.VmmType, monCfg types.MonitorConfig, cntrMounts []specs.Mount) (monitorResources, error) {
+// execution environment, apart from the block devices. tuntap says whether the
+// monitor gets a tap, and so the tun device and the capability to attach it.
+func getMonitorResources(rfs rootfsBuilder, vmm types.VMM, vmmType hypervisors.VmmType, monCfg types.MonitorConfig, cntrMounts []specs.Mount, tuntap bool) (monitorResources, error) {
 	var res monitorResources
 	var err error
 
@@ -474,7 +447,7 @@ func getMonitorResources(rfs rootfsBuilder, vmm types.VMM, vmmType hypervisors.V
 
 	// Whether the monitor gets a tap is decided here, once, for its devices
 	// and for its capabilities.
-	res.TUNTAP = vmm.UsesTUNTAP()
+	res.TUNTAP = tuntap
 	res.Devices, err = getMonitorDevices(vmm.UsesKVM(), res.TUNTAP)
 	if err != nil {
 		return res, fmt.Errorf("failed to get host devices for monitor: %w", err)
@@ -540,6 +513,12 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 	// Select the bind mounts passed to the guest once, for every step of the
 	// rootfs setup. Without a guest rootfs, no mount is passed to the guest.
 	// TODO handle other types of mounts too
+	// The OCI spec makes process optional, and a spec without one runs the
+	// guest's process as root.
+	var user specs.User
+	if u.Spec.Process != nil {
+		user = u.Spec.Process.User
+	}
 	var mounts []specs.Mount
 	switch rootfsParams.Type {
 	case "block", "initrd", "virtiofs", "9pfs":
@@ -563,6 +542,9 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 			uruncJSONPath:   uruncJSONFilename,
 			guestType:       u.State.Annotations[annotType],
 			guest:           unikernel,
+			containerBoot:   u.isContainerBoot(),
+			bootKernelHost:  u.State.Annotations[annotBootKernel],
+			bootInitrdHost:  u.State.Annotations[annotBootInitrd],
 		}, nil
 	case "initrd":
 		return initrdRootfs{
@@ -573,12 +555,16 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 		}, nil
 	case "virtiofs", "9pfs":
 		return sharedfsRootfs{
-			mounts:      mounts,
-			mountedPath: rootfsParams.MountedPath,
-			sfsType:     rootfsParams.Type,
-			vfsdConfig:  u.UruncCfg.ExtraBins["virtiofsd"],
-			sharedPath:  containerRootfsMountPath,
-			memory:      memory,
+			mounts:         mounts,
+			mountedPath:    rootfsParams.MountedPath,
+			sfsType:        rootfsParams.Type,
+			vfsdConfig:     u.UruncCfg.ExtraBins["virtiofsd"],
+			sharedPath:     containerRootfsMountPath,
+			memory:         memory,
+			bootKernelHost: u.State.Annotations[annotBootKernel],
+			bootInitrdHost: u.State.Annotations[annotBootInitrd],
+			containerUID:   user.UID,
+			containerGID:   user.GID,
 		}, nil
 	default:
 		return noRootfs{
@@ -587,6 +573,43 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 			annotBlockMountPoint: u.State.Annotations[annotBlockMntPoint],
 		}, nil
 	}
+}
+
+// agentHostDevices returns the host devices the monitor of a container boot
+// needs for the transport of the exec agent, looked up with lookup. qemu opens
+// /dev/vhost-vsock to back the guest's vhost-vsock device, but it runs in the
+// pivoted monitor rootfs, which has no device nodes of its own, so that node
+// is created there, in both the libcontainer and the plain path. firecracker,
+// cloud-hypervisor and hvi serve the guest's vsock over a unix socket in the
+// monitor rootfs and need no device.
+func agentHostDevices(vmmType hypervisors.VmmType, lookup func(string) (specs.LinuxDevice, error)) ([]specs.LinuxDevice, error) {
+	if vmmType != hypervisors.QemuVmm {
+		return nil, nil
+	}
+	dev, err := lookup(vhostVsockDevice)
+	if err != nil {
+		return nil, fmt.Errorf("the exec agent of a container boot on qemu needs %s on the host: %w", vhostVsockDevice, err)
+	}
+	return []specs.LinuxDevice{dev}, nil
+}
+
+// hostArch is the architecture of the host, and of the guests urunc boots.
+// Tests replace it.
+var hostArch = runtime.GOARCH
+
+// handlesPowerButton reports whether the guest stops on a press of its power
+// button. urunit, the init of a generic container boot, stops the application
+// on the ACPI power button, which the guest has on x86. It does not watch the
+// GPIO power key of arm64, and other guests watch neither.
+func (u *Unikontainer) handlesPowerButton() bool {
+	return u.isContainerBoot() && hostArch == "amd64"
+}
+
+// isContainerBoot reports whether the container is a generic container boot:
+// an unmodified image booted with the host kernel and boot initrd named by the
+// bootKernel and bootInitrd annotations.
+func (u *Unikontainer) isContainerBoot() bool {
+	return u.State.Annotations[annotBootKernel] != "" && u.State.Annotations[annotBootInitrd] != ""
 }
 
 // monitorMemoryBytes returns the guest memory size in bytes, honoring a memory
@@ -600,6 +623,139 @@ func monitorMemoryBytes(defaultMem uint, resources *specs.LinuxResources) uint64
 	}
 
 	return mem
+}
+
+// maxCpusetCPUs bounds how many CPUs a cpuset list may name before it is
+// taken as malformed. It is far above any host, and it keeps a range such as
+// "0-4294967295" from allocating a set that size.
+const maxCpusetCPUs = 1 << 16
+
+// maxGuestVCPUs returns the most vCPUs the monitor of vmmType boots a guest
+// with on the architecture goarch, or 0 for no known limit. A larger count
+// makes the monitor refuse to start.
+//
+//   - firecracker: 32 (MAX_SUPPORTED_VCPUS up to v1.7, MAX_SUPPORTED_KVM_VCPUS
+//     in v1.18).
+//   - cloud-hypervisor: 255. The count is a u8 before v48, and 255 stays the
+//     limit on arm64 after it.
+//   - qemu: 255 for the default pc machine on x86_64, 512 for virt on arm64,
+//     which picks GICv3 for more than 8.
+//   - hvi: 254 on x86_64, 507 on arm64 with GICv3.
+func maxGuestVCPUs(vmmType hypervisors.VmmType, goarch string) uint {
+	switch vmmType {
+	case hypervisors.FirecrackerVmm:
+		return 32
+	case hypervisors.CloudHypervisorVmm:
+		return 255
+	case hypervisors.QemuVmm:
+		if goarch == "arm64" {
+			return 512
+		}
+		return 255
+	}
+	return 0
+}
+
+// monitorVCPUs returns the vCPU count for a container boot guest, taken from
+// the container's CPU resources and capped at hostCPUs and at monitorMax, the
+// most the monitor boots (see maxGuestVCPUs). A zero cap is no cap.
+//
+// A CPU quota gives ceil(quota/period) vCPUs, which is what `nerdctl run
+// --cpus` sets. A cpuset gives the number of CPUs it names. When both are set
+// the smaller wins. Without either, or with a cpuset that cannot be read, it
+// returns defaultVCPUs.
+func monitorVCPUs(defaultVCPUs uint, resources *specs.LinuxResources, hostCPUs, monitorMax uint) uint {
+	n := defaultVCPUs
+	if resources != nil && resources.CPU != nil {
+		cpu := resources.CPU
+		var fromQuota, fromSet uint
+		if cpu.Quota != nil && *cpu.Quota > 0 && cpu.Period != nil && *cpu.Period > 0 {
+			quota, period := uint64(*cpu.Quota), *cpu.Period // nolint:gosec
+			fromQuota = uint((quota + period - 1) / period)
+		}
+		if cpu.Cpus != "" {
+			count, err := cpusetCount(cpu.Cpus)
+			if err != nil {
+				uniklog.WithError(err).Warn("ignoring the container's cpuset for the vCPU count")
+			}
+			fromSet = count
+		}
+		switch {
+		case fromQuota > 0 && fromSet > 0:
+			n = min(fromQuota, fromSet)
+		case fromQuota > 0:
+			n = fromQuota
+		case fromSet > 0:
+			n = fromSet
+		}
+	}
+	if hostCPUs > 0 && n > hostCPUs {
+		uniklog.WithFields(logrus.Fields{
+			"requested": n,
+			"host CPUs": hostCPUs,
+		}).Warn("capping the guest's vCPUs at the CPUs urunc may run on")
+		n = hostCPUs
+	}
+	if monitorMax > 0 && n > monitorMax {
+		uniklog.WithFields(logrus.Fields{
+			"requested":   n,
+			"monitor max": monitorMax,
+		}).Warn("capping the guest's vCPUs at the most the monitor boots")
+		n = monitorMax
+	}
+	if n < 1 {
+		n = 1
+	}
+
+	return n
+}
+
+// cpusetCount returns how many distinct CPUs a cpuset list names, for
+// instance 5 for "0-3,6".
+func cpusetCount(list string) (uint, error) {
+	seen := map[uint64]struct{}{}
+	for _, part := range strings.Split(list, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		lo, hi, isRange := strings.Cut(part, "-")
+		first, err := strconv.ParseUint(lo, 10, 32)
+		if err != nil {
+			return 0, fmt.Errorf("cpuset %q: %w", list, err)
+		}
+		last := first
+		if isRange {
+			last, err = strconv.ParseUint(hi, 10, 32)
+			if err != nil {
+				return 0, fmt.Errorf("cpuset %q: %w", list, err)
+			}
+			if last < first {
+				return 0, fmt.Errorf("cpuset %q: range %q runs backwards", list, part)
+			}
+		}
+		if last-first >= maxCpusetCPUs || len(seen)+int(last-first) >= maxCpusetCPUs {
+			return 0, fmt.Errorf("cpuset %q names more than %d CPUs", list, maxCpusetCPUs)
+		}
+		for c := first; c <= last; c++ {
+			seen[c] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return 0, fmt.Errorf("cpuset %q names no CPU", list)
+	}
+
+	return uint(len(seen)), nil
+}
+
+// verboseGuestLogs reports whether the guest should log fully, mirroring
+// urunc's own effective log verbosity. Every urunc process sets the global
+// logger level from the live config (and the --debug flag) at startup, so it is
+// read from there rather than from u.UruncCfg, which is rebuilt from state.json
+// and deliberately does not carry the log level. A debug (or trace) level is
+// verbose; anything quieter keeps the guest quiet.
+func verboseGuestLogs() bool {
+	return logrus.GetLevel() >= logrus.DebugLevel
 }
 
 // guestDefaultMemoryMB returns the memory, in MiB, to give a guest when the
@@ -678,9 +834,37 @@ func (u *Unikontainer) buildMonitorSpec(rootfsParams types.RootfsParams, monRes 
 		BlkDevName: u.State.Annotations[annotBlkDev],
 		Rootfs:     rootfsParams,
 		Block:      monRes.BlockArgs,
+		// Mirror urunc's own log verbosity onto the guest: only a debug (or more
+		// verbose) level lets the guest log fully; otherwise it boots quietly.
+		Verbose: verboseGuestLogs(),
 	}
 
 	vmmArgs.Sharedfs = monRes.Sharedfs
+	if u.isContainerBoot() {
+		// Generic container boot: the image ships no kernel, so the monitor
+		// boots the host kernel and boot initrd that the rootfs builder mounted
+		// into the monitor rootfs. The guest gets a private copy of that initrd
+		// carrying this container's urunit configuration, written by the Linux
+		// guest builder (see unikernels.Linux) from the mounted one.
+		vmmArgs.UnikernelPath = constants.ContainerBootKernelPath
+		vmmArgs.InitrdPath = constants.ContainerBootGuestInitrdPath
+		guest.ContainerBoot = true
+		guest.InitrdPath = constants.ContainerBootInitrdPath
+		// The boot initrd starts urunit-agent in the guest. Give the VM a
+		// vsock device with a deterministic guest CID, so that urunc exec can
+		// dial (CID, agent port) and open exec sessions. vsock accepts many
+		// connections, so exec sessions are concurrent and independent. On qemu
+		// the host reaches it through /dev/vhost-vsock; firecracker multiplexes
+		// vsock over a host unix socket, created at this monitor-rootfs path.
+		vmmArgs.AgentVsockCID = idToGuestCID(u.State.ID)
+		vmmArgs.AgentVsockUDS = constants.AgentVsockUDSPath
+		// The guest is a generic Linux kernel, which runs SMP, so it gets the
+		// CPUs the container asked for. A unikernel keeps the monitor default:
+		// many run on one CPU whatever the VM has, and a CPU limit meant for a
+		// pod should not multiply their vCPUs.
+		vmmArgs.VCPUs = monitorVCPUs(defaultVCPUs, u.Spec.Linux.Resources, uint(runtime.NumCPU()),
+			maxGuestVCPUs(hypervisors.VmmType(vmmType), runtime.GOARCH))
+	}
 
 	mSpec.ContainerID = u.State.ID
 	mSpec.UnikernelType = unikernelType
@@ -746,7 +930,7 @@ func (u *Unikontainer) setupMonitorRootfs(monRootfs string, monRes monitorResour
 }
 
 // nolint:gocyclo
-func (u *Unikontainer) Exec(metrics m.Writer) error {
+func (u *Unikontainer) Exec(metrics m.Writer) (retErr error) {
 	metrics.Capture(m.TS15)
 
 	// The chosen guest rootfs params, together with the monitor mounts, devices
@@ -822,7 +1006,9 @@ func (u *Unikontainer) Exec(metrics m.Writer) error {
 		if err != nil {
 			return fmt.Errorf("failed to prepare the vsock environment: %w", err)
 		}
-		err = setupDevices(rootfsParams.MonRootfs, vaccelDevices, false)
+		// A container boot on qemu already has /dev/vhost-vsock in the
+		// monitor rootfs, for the exec agent.
+		err = setupDevices(rootfsParams.MonRootfs, missingDevices(monRes.Devices, vaccelDevices), false)
 		if err != nil {
 			return fmt.Errorf("failed to create devices in monitor rootfs: %w", err)
 		}
@@ -849,14 +1035,18 @@ func (u *Unikontainer) Exec(metrics m.Writer) error {
 	// containerRootfsMountPath, so SecureJoin resolves the image's
 	// symlinks against the container's image rootfs. This must run after
 	// the pivot and before unikernel.Init/BuildExecCmd, the only consumers
-	// of these paths.
-	vmmArgs.UnikernelPath, err = confineToContainerRootfs(vmmArgs.UnikernelPath)
-	if err != nil {
-		return err
-	}
-	vmmArgs.InitrdPath, err = confineToContainerRootfs(vmmArgs.InitrdPath)
-	if err != nil {
-		return err
+	// of these paths. The exception is a generic container boot, whose boot
+	// files come from validated host paths mounted into the monitor rootfs
+	// rather than from the image.
+	if !unikernelParams.ContainerBoot {
+		vmmArgs.UnikernelPath, err = confineToContainerRootfs(vmmArgs.UnikernelPath)
+		if err != nil {
+			return err
+		}
+		vmmArgs.InitrdPath, err = confineToContainerRootfs(vmmArgs.InitrdPath)
+		if err != nil {
+			return err
+		}
 	}
 	vmmArgs.SnapshotPath, err = confineToContainerRootfs(vmmArgs.SnapshotPath)
 	if err != nil {
@@ -876,6 +1066,31 @@ func (u *Unikontainer) Exec(metrics m.Writer) error {
 		return err
 	}
 
+	// Spawn virtiofsd (when the rootfs or the volumes need it) before the drop
+	// below, as the identity preStartCredential picks for it: root for a root
+	// container, else the container user or the host owner the container user
+	// is mapped onto. Its vhost-user socket belongs to that identity; while
+	// still root, wait for it and relax its mode so the monitor can connect
+	// after dropping to the container user.
+	preStart, err := startPreStartCmds([][]string{monRes.PreStartCmd}, u.Spec.Process.User, 5*time.Second)
+	defer func() {
+		if err != nil {
+			stopProcesses(preStart)
+		}
+	}()
+	if err != nil {
+		return err
+	}
+
+	// The monitor binds its own vsock multiplexer socket, and it does so
+	// after the drop below. The rootfs root belongs to root, so give it a
+	// directory of its own first, or an image whose user is not root cannot
+	// create the socket and the monitor fails to boot.
+	if needsMonitorSockDir(hypervisors.VmmType(ms.MonitorType), vmmArgs, vmm.SupportsControlSocket()) {
+		if err = makeMonitorSockDir(u.Spec.Process.User); err != nil {
+			return err
+		}
+	}
 	// uid/gid
 	// Setup uid, gid and additional groups for the monitor process
 	err = setupUser(u.Spec.Process.User)
@@ -886,9 +1101,8 @@ func (u *Unikontainer) Exec(metrics m.Writer) error {
 	// Create the socket directory after setupUser, so the monitor's user owns
 	// it and a non-root monitor can bind there. The monitor creates the socket.
 	if vmm.SupportsControlSocket() && vmmArgs.SocketPath != "" {
-		sockDir := filepath.Dir(vmmArgs.SocketPath)
-		if err = os.MkdirAll(sockDir, 0o700); err != nil {
-			return fmt.Errorf("failed to create control socket directory %q: %w", sockDir, err)
+		if err = prepareControlSocket(vmmArgs.SocketPath); err != nil {
+			return err
 		}
 	}
 
@@ -899,11 +1113,6 @@ func (u *Unikontainer) Exec(metrics m.Writer) error {
 	// we should treat this hook, because it might refer to operations like
 	// ldconfig etc.
 	err = u.ExecuteHooks("StartContainer")
-	if err != nil {
-		return err
-	}
-
-	err = spawnProcess(monRes.PreStartCmd)
 	if err != nil {
 		return err
 	}
@@ -1008,6 +1217,83 @@ func execMonitor(metrics m.Writer, vmm types.VMM, execArgs types.ExecArgs, execC
 	return hintHostLibs(fmt.Errorf("failed to execute %s: %w", vmm.Path(), err))
 }
 
+// needsMonitorSockDir reports whether the monitor of vmmType binds a socket of
+// its own under constants.MonitorSockDir: the vsock unix socket of the exec
+// agent of a container boot on firecracker, cloud-hypervisor or hvi, or a
+// control socket placed there when the monitor has one. qemu reaches the agent
+// through the host's /dev/vhost-vsock instead, and a unikernel has no agent.
+// makeMonitorSockDir needs CAP_CHOWN for a container user other than root,
+// which a libcontainer monitor has only when the container does, so it runs
+// only for a monitor that uses the directory, and in libcontainer mode
+// prepareMonitorSockDir gives the directory to that user at create.
+func needsMonitorSockDir(vmmType hypervisors.VmmType, args types.ExecArgs, controlSocket bool) bool {
+	if args.AgentVsockCID != 0 && args.AgentVsockUDS != "" &&
+		pathUnder(filepath.Clean(args.AgentVsockUDS), constants.MonitorSockDir) {
+		switch vmmType {
+		case hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm:
+			return true
+		}
+	}
+	return controlSocket && args.SocketPath != "" &&
+		pathUnder(filepath.Clean(args.SocketPath), constants.MonitorSockDir)
+}
+
+// makeMonitorSockDir creates the directory the monitor binds its own sockets
+// in and hands it to the user the monitor will run as.
+//
+// # Errors
+//
+// Errors if the directory cannot be created, or its ownership not set.
+func makeMonitorSockDir(user specs.User) error {
+	return makeSockDir(constants.MonitorSockDir, user, os.Chown)
+}
+
+// makeSockDir creates dir and gives it to user with chown. A directory that
+// already belongs to user is left as it is, so a monitor without CAP_CHOWN
+// starts in the directory prepareMonitorSockDir made for it.
+func makeSockDir(dir string, user specs.User, chown func(string, int, int) error) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("could not create %s: %w", dir, err)
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("could not stat %s: %w", dir, err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && fi.IsDir() && st.Uid == user.UID && st.Gid == user.GID {
+		return nil
+	}
+	if err := chown(dir, int(user.UID), int(user.GID)); err != nil {
+		return fmt.Errorf("could not give %s to %d:%d: %w", dir, user.UID, user.GID, err)
+	}
+	return nil
+}
+
+// prepareMonitorSockDir creates constants.MonitorSockDir in the monitor rootfs
+// monRootfs and gives it to user. In libcontainer mode "urunc create" runs it
+// as root, before the monitor starts with only the container's capabilities.
+// Every lookup stays inside monRootfs.
+//
+// # Errors
+//
+// Errors if the directory cannot be created, or its ownership not set.
+func prepareMonitorSockDir(monRootfs string, user specs.User) error {
+	root, err := os.OpenFile(monRootfs, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("could not open the monitor rootfs %s: %w", monRootfs, err)
+	}
+	defer root.Close()
+
+	dir, err := pathrs.MkdirAllHandle(root, constants.MonitorSockDir, 0o755)
+	if err != nil {
+		return fmt.Errorf("could not create %s in the monitor rootfs: %w", constants.MonitorSockDir, err)
+	}
+	defer dir.Close()
+	if err := unix.Fchownat(int(dir.Fd()), "", int(user.UID), int(user.GID), unix.AT_EMPTY_PATH); err != nil {
+		return fmt.Errorf("could not give %s in the monitor rootfs to %d:%d: %w", constants.MonitorSockDir, user.UID, user.GID, err)
+	}
+	return nil
+}
+
 func setupUser(user specs.User) error {
 	runtime.LockOSThread()
 	// Set the user for the current go routine to exec the Monitor
@@ -1067,8 +1353,105 @@ func (u *Unikontainer) removeControlSocket(socketPath string) error {
 	return os.Remove(sockRealPath)
 }
 
+// prepareControlSocket creates the directory of the monitor's control socket.
+// A guest stopped gracefully takes its monitor down with it, and nothing
+// removes the socket then, so a socket found there is a leftover and goes.
+// Anything else at socketPath is left for the monitor's bind to fail on.
+func prepareControlSocket(socketPath string) error {
+	sockDir := filepath.Dir(socketPath)
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return fmt.Errorf("failed to create control socket directory %q: %w", sockDir, err)
+	}
+	info, err := os.Lstat(socketPath)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return nil
+	}
+	if err = os.Remove(socketPath); err != nil {
+		return fmt.Errorf("failed to remove stale control socket %q: %w", socketPath, err)
+	}
+	return nil
+}
+
+// openControlSocket opens the monitor's control socket, for this root process
+// to dial through /proc/self/fd. The monitor owns its rootfs, so the socket is
+// opened inside it: a symlink swapped in at socketPath cannot point the dial
+// at a socket outside it.
+func (u *Unikontainer) openControlSocket(socketPath string) (*os.File, error) {
+	sock, err := pathrs.OpenInRoot(u.monitorRootfs(), socketPath)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err = unix.Fstat(int(sock.Fd()), &st); err != nil {
+		sock.Close()
+		return nil, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		sock.Close()
+		return nil, fmt.Errorf("%s is not a socket", socketPath)
+	}
+	return sock, nil
+}
+
 // Signal sends a specified signal to container's init.
 func (u *Unikontainer) Signal(signal unix.Signal) error {
+	return u.SignalWith(signal, nil)
+}
+
+// GuestSignaller delivers a signal to the init of a running guest, the
+// supervisor of a generic container boot, from the host.
+type GuestSignaller func(unix.Signal) error
+
+// ErrGuestSignalUnconfirmed is what a GuestSignaller returns when the guest's
+// agent took the signal request but ended the session before answering. The
+// guest init stops the agent as soon as the application exits, and syncs its
+// disks and powers off after that, so a stop that worked often ends this way.
+var ErrGuestSignalUnconfirmed = errors.New("the guest agent ended the session before answering")
+
+// guestShutdownGrace bounds how long SignalWith waits for the monitor to exit
+// after ErrGuestSignalUnconfirmed, before it signals the monitor itself.
+var guestShutdownGrace = 5 * time.Second
+
+// monitorGone reports whether the process pid has exited: it no longer
+// exists, or it is a zombie that its parent has not reaped yet.
+func monitorGone(pid int) bool {
+	if err := unix.Kill(pid, 0); errors.Is(err, unix.ESRCH) {
+		return true
+	}
+	stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	// The state follows the command name, which is in parentheses and may
+	// itself contain ") ", so the last one ends it.
+	end := bytes.LastIndex(stat, []byte(") "))
+	return end >= 0 && end+2 < len(stat) && stat[end+2] == 'Z'
+}
+
+// waitMonitorGone waits up to timeout for the process pid to exit and
+// reports whether it did.
+func waitMonitorGone(pid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if monitorGone(pid) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// SignalWith sends signal to the container's init. For a generic container
+// boot, guest delivers it to the guest's init, which hands it to the
+// application. The application then exits, and the guest syncs its disks
+// and powers off, which ends the monitor. The monitor itself gets the signal
+// only for SIGKILL, for any other container, or when guest is nil or fails.
+// When guest returns ErrGuestSignalUnconfirmed, the monitor gets the signal
+// only if it is still running after guestShutdownGrace. Signalling it at once
+// would end the guest before it synced its disks.
+func (u *Unikontainer) SignalWith(signal unix.Signal, guest GuestSignaller) error {
 	// A monitor that never started has no pid, and kill(2) reads a pid <= 0
 	// as a process group. There is nothing to signal.
 	if u.State.Pid <= 0 {
@@ -1082,14 +1465,49 @@ func (u *Unikontainer) Signal(signal unix.Signal) error {
 		return err
 	}
 
-	if err = vmm.Signal(u.State.Pid, signal); err != nil {
-		return err
+	socketPath := u.UruncCfg.Monitors[vmmType].SocketPath
+	hasSocket := socketPath != "" && vmm.SupportsControlSocket()
+
+	delivered := false
+	if guest != nil && signal != unix.SIGKILL && u.isContainerBoot() {
+		err = guest(signal)
+		switch {
+		case err == nil:
+			delivered = true
+		case errors.Is(err, ErrGuestSignalUnconfirmed) && waitMonitorGone(u.State.Pid, guestShutdownGrace):
+			uniklog.WithError(err).Debugf("the guest powered off after signal %d", signal)
+			delivered = true
+		default:
+			uniklog.WithError(err).Warnf("could not hand signal %d to the guest init; signalling the monitor", signal)
+		}
+	}
+	if !delivered {
+		// The monitor may turn the signal into a request to the guest through
+		// its control socket: cloud-hypervisor presses the guest's power
+		// button. Only a guest that acts on the button gets the request, or
+		// the signal would never stop the others. Without the socket the
+		// monitor gets the signal.
+		ctrlSock := ""
+		if hasSocket && u.handlesPowerButton() {
+			sock, sockErr := u.openControlSocket(socketPath)
+			if sockErr != nil {
+				uniklog.Debugf("signalling without the control socket: %v", sockErr)
+			} else {
+				defer sock.Close()
+				ctrlSock = fmt.Sprintf("/proc/self/fd/%d", sock.Fd())
+			}
+		}
+
+		if err = vmm.Signal(u.State.Pid, signal, ctrlSock); err != nil {
+			return err
+		}
 	}
 
-	// A stop calls kill with SIGTERM and never runs Delete, so the socket is
-	// removed here too. Best-effort: a failure must not fail the signal.
-	socketPath := u.UruncCfg.Monitors[vmmType].SocketPath
-	if (signal == unix.SIGKILL || signal == unix.SIGTERM) && socketPath != "" && vmm.SupportsControlSocket() {
+	// A SIGKILL leaves no monitor behind, so its socket goes too. A monitor
+	// stopped otherwise may still be running; prepareControlSocket removes
+	// what it leaves before the next monitor binds. Best-effort: a failure
+	// must not fail the signal.
+	if signal == unix.SIGKILL && hasSocket {
 		if rmErr := u.removeControlSocket(socketPath); rmErr != nil {
 			uniklog.Warnf("failed to remove control socket: %v", rmErr)
 		}
@@ -1712,4 +2130,44 @@ func hostnameFromMount(mounts []specs.Mount) string {
 		return strings.TrimSpace(line)
 	}
 	return ""
+}
+
+// AgentVsockCID returns the guest CID of the in-guest urunit-agent for this
+// container. The qemu monitor gives the VM a vhost-vsock device with this CID,
+// the agent listens on agentproto.DefaultVsockPort, and urunc exec dials
+// (CID, port) over AF_VSOCK. The CID is derived from the container id, exactly
+// as the monitor spec derives it.
+func (u *Unikontainer) AgentVsockCID() uint32 {
+	return uint32(idToGuestCID(u.State.ID)) //nolint:gosec // idToGuestCID returns a small positive CID
+}
+
+// AgentTransport describes how urunc exec reaches the in-guest exec agent. The
+// agent listens on the same vsock port for every monitor; only the host side of
+// the transport differs.
+type AgentTransport struct {
+	// CID is the guest's vsock context id.
+	CID uint32
+	// VsockUDS, when set, is the host path of the monitor's hybrid-vsock unix
+	// socket: exec connects to it and asks for the agent port with a CONNECT
+	// line. firecracker and cloud-hypervisor work this way. When empty (qemu),
+	// exec dials AF_VSOCK(CID, port) through the host vhost-vsock.
+	VsockUDS string
+	// Relay marks VsockUDS as a socket the monitor relays straight to the
+	// agent's port, with no CONNECT line. hvi works this way.
+	Relay bool
+}
+
+// AgentTransportInfo returns how to reach this container's exec agent, derived
+// from the same state the monitor used to configure the vsock device.
+func (u *Unikontainer) AgentTransportInfo() AgentTransport {
+	t := AgentTransport{CID: u.AgentVsockCID()}
+	// firecracker, cloud-hypervisor and hvi expose vsock as a host unix socket
+	// in the monitor rootfs; qemu uses the host's /dev/vhost-vsock (no socket
+	// path).
+	switch hypervisors.VmmType(u.State.Annotations[annotHypervisor]) {
+	case hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm:
+		monRootfs := filepath.Join(filepath.Clean(u.State.Bundle), monitorRootfsDirName)
+		t.VsockUDS = filepath.Join(monRootfs, constants.AgentVsockUDSPath)
+	}
+	return t
 }

@@ -398,7 +398,9 @@ rm ${ARCHIVE}
 
 Any other [release](https://github.com/urunc-dev/monitors-build/releases) from
 `v0.2.0` on can be used instead, by setting `MONITORS_BUILD_VERSION` to its
-tag.
+tag. The Cloud Hypervisor of `v0.2.0` is v50.0, on which `urunc` refuses the
+`overlay-block` root mode; it needs v51.0 or newer, which can be installed on
+its own as shown [below](#cloud-hypervisor).
 
 After downloading all the binaries, we need to let `urunc` know where they are.
 Therefore, three fields need to be updated in [`urunc`'s
@@ -493,8 +495,10 @@ rm -fr release-${VERSION}-${ARCH}
 #### Cloud Hypervisor
 
 [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervisor)
-provides releases with statically-built binaries. To get a specific version
-(e.g. v[[ versions.clh ]]):
+provides releases with statically-built binaries. The `overlay-block` root
+mode needs v51.0 or newer (see
+[Cloud Hypervisor](hypervisor-support.md#cloud-hypervisor)). To get a specific
+version (e.g. v[[ versions.clh ]]):
 
 ```bash
 ARCH="$(uname -m)"
@@ -678,6 +682,11 @@ and change or append the following lines:
 ```
 
 ///
+
+`pod_annotations` lets every pod set the urunc annotations, including the
+host paths `bootKernel` and `bootInitrd`. urunc accepts those only
+under the directories of `[runtime] annotation_host_dirs` in its own
+configuration (see [Configuration](configuration.md#runtime)).
 
 After updating the configuration, containerd needs to restart:
 

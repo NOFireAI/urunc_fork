@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -331,24 +333,172 @@ func convertUint32ToIntSlice(valSlice []uint32, size int) []int {
 // 	return data.Bytes(), nil
 // }
 
-// spawnProcess starts the process described by argv, whose first element is the
-// binary. An empty argv is a no-op.
-func spawnProcess(argv []string) error {
-	if len(argv) == 0 {
+// vhostSocketPath returns the --socket-path argument of a virtiofsd PreStartCmd,
+// or "" when the command creates no such socket (e.g. 9pfs, block, no rootfs).
+func vhostSocketPath(argv []string) string {
+	for _, a := range argv {
+		if sock, ok := strings.CutPrefix(a, "--socket-path="); ok {
+			return sock
+		}
+	}
+	return ""
+}
+
+// waitAndChmodSocket waits for a unix socket to be created, then sets its mode.
+// virtiofsd is spawned before the monitor drops to the container user, and its
+// vhost-user socket belongs to the user virtiofsd runs as (see
+// preStartCredential), which is not always the user of the monitor. So while
+// still root we wait for the socket and relax its mode, so the monitor can
+// connect. Waiting also absorbs virtiofsd's startup race, where the socket does
+// not yet exist when spawnProcess returns. The socket lives in the pivoted
+// monitor rootfs, so widening its mode does not expose it beyond this
+// container's namespace.
+func waitAndChmodSocket(path string, mode os.FileMode, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if fi, err := os.Stat(path); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			if err := os.Chmod(path, mode); err != nil {
+				return fmt.Errorf("could not chmod vhost-user socket %s: %w", path, err)
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("vhost-user socket %s did not appear within %s", path, timeout)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// preStartCredential returns the identity a PreStartCmd (virtiofsd) runs as,
+// for a container whose process runs as user. A nil credential keeps the
+// caller's, root.
+//
+// virtiofsd performs the guest's file operations on the shared rootfs and
+// volumes with its own host identity. For a root container that is root, as
+// the container itself. For a non-root container it is the container user, so
+// the guest gets no more on the host files than the container user has, as with
+// runc. When virtiofsd maps the container user onto the host owner of a volume
+// (the map:<guest>:<host>:<count> form of --translate-uid/--translate-gid, see
+// virtiofsIDTranslations), it runs as that host owner instead: the guest user
+// then reads and writes the volume as its owner, and its new files land under
+// that owner. The supplementary groups are the container's, such as a fsGroup.
+func preStartCredential(argv []string, user specs.User) *syscall.Credential {
+	if user.UID == 0 {
 		return nil
+	}
+	cred := &syscall.Credential{
+		Uid:    user.UID,
+		Gid:    user.GID,
+		Groups: append([]uint32(nil), user.AdditionalGids...),
+	}
+	if host, ok := translatedHostID(argv, "--translate-uid", user.UID); ok {
+		cred.Uid = host
+	}
+	if host, ok := translatedHostID(argv, "--translate-gid", user.GID); ok {
+		cred.Gid = host
+	}
+	return cred
+}
+
+// translatedHostID returns the host id that a "map:<guest>:<host>:<count>"
+// value of the virtiofsd option opt maps the guest id onto, and whether argv
+// has such a value. Both the "opt value" and the "opt=value" forms are read.
+func translatedHostID(argv []string, opt string, guest uint32) (uint32, bool) {
+	for i, a := range argv {
+		val, ok := strings.CutPrefix(a, opt+"=")
+		if !ok {
+			if a != opt || i+1 >= len(argv) {
+				continue
+			}
+			val = argv[i+1]
+		}
+		f := strings.Split(val, ":")
+		if len(f) != 4 || f[0] != "map" {
+			continue
+		}
+		g, err1 := strconv.ParseUint(f[1], 10, 32)
+		h, err2 := strconv.ParseUint(f[2], 10, 32)
+		n, err3 := strconv.ParseUint(f[3], 10, 32)
+		if err1 != nil || err2 != nil || err3 != nil {
+			continue
+		}
+		if uint64(guest) < g || uint64(guest) >= g+n {
+			continue
+		}
+		// A range that runs past the last 32-bit id maps nothing there.
+		host := h + (uint64(guest) - g)
+		if host > math.MaxUint32 {
+			continue
+		}
+		return uint32(host), true
+	}
+	return 0, false
+}
+
+// spawnProcess starts the process described by argv, whose first element is the
+// binary, as cred, or as the caller when cred is nil, and returns it. An empty
+// argv is a no-op and returns no process.
+func spawnProcess(argv []string, cred *syscall.Credential) (*os.Process, error) {
+	if len(argv) == 0 {
+		return nil, nil
 	}
 
 	// argv is built by urunc, based on its config, not untrusted input
 	cmd := exec.Command(argv[0], argv[1:]...) //nolint:gosec
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	if cred != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+	}
 
 	err := cmd.Start()
 	if err != nil {
-		return hintHostLibs(fmt.Errorf("failed to start %s: %w", argv[0], err))
+		return nil, hintHostLibs(fmt.Errorf("failed to start %s: %w", argv[0], err))
 	}
 
-	return nil
+	return cmd.Process, nil
+}
+
+// startPreStartCmds starts the PreStartCmds of the monitor (virtiofsd), each as
+// the identity preStartCredential picks for it for a container whose process
+// runs as user. It waits up to sockTimeout for the vhost-user socket of each
+// and relaxes its mode (see waitAndChmodSocket). It returns the processes it
+// started, also when it fails, so that the caller stops them (see
+// stopProcesses) if the monitor does not start.
+func startPreStartCmds(cmds [][]string, user specs.User, sockTimeout time.Duration) ([]*os.Process, error) {
+	var procs []*os.Process
+	for _, cmd := range cmds {
+		p, err := spawnProcess(cmd, preStartCredential(cmd, user))
+		if err != nil {
+			return procs, err
+		}
+		if p != nil {
+			procs = append(procs, p)
+		}
+		if sock := vhostSocketPath(cmd); sock != "" {
+			if err = waitAndChmodSocket(sock, 0o666, sockTimeout); err != nil {
+				return procs, err
+			}
+		}
+	}
+	return procs, nil
+}
+
+// stopProcesses kills and reaps procs, the PreStartCmds of a monitor that does
+// not start, so that no virtiofsd keeps serving the container's files. After
+// the drop to the container user, a process that runs as another host user
+// (see preStartCredential) can not be signalled any more. It is left running,
+// with a warning.
+func stopProcesses(procs []*os.Process) {
+	for _, p := range procs {
+		if err := p.Kill(); err != nil {
+			if !errors.Is(err, os.ErrProcessDone) {
+				uniklog.WithError(err).Warnf("could not stop process %d", p.Pid)
+			}
+			continue
+		}
+		_, _ = p.Wait()
+	}
 }
 
 // hintHostLibs adds a hint about host_libs to an error of executing a binary
@@ -370,6 +520,8 @@ func hintHostLibs(err error) error {
 	return fmt.Errorf("%w (an interpreter of the binary is missing, e.g. the dynamic loader of a dynamically linked binary, which needs its libraries in host_libs)", err)
 }
 
+// resolveAgainstBase returns path unchanged when it is absolute, otherwise it
+// resolves path relative to base (making base absolute first if needed).
 func resolveAgainstBase(base string, path string) (string, error) {
 	resolvedPath := path
 
@@ -389,6 +541,7 @@ func resolveAgainstBase(base string, path string) (string, error) {
 	return resolvedPath, nil
 }
 
+// fileExists reports whether fpath can be stat'd.
 func fileExists(fpath string) bool {
 	var fileInfo unix.Stat_t
 

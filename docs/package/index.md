@@ -82,6 +82,33 @@ Apart from the above, `urunc` accepts the following optional annotations:
   guest may serve on, as a comma-separated list of ports and `LOW-HIGH` ranges
   (e.g. `8080,9000-9100`). Without it the guest serves on any port, as a
   container does. Only supported by `hyperlight-unikraft`.
+- `com.urunc.unikernel.bootKernel`: An absolute host path to a Linux kernel
+  image (e.g. a `bzImage`) used to boot an otherwise unmodified container image
+  as a Linux guest. It must be set together with `bootInitrd`. On `qemu` and
+  `cloud-hypervisor` the guest console is the virtio console, `hvc0`, with the
+  8250 UARTs off, so the kernel needs `CONFIG_VIRTIO_CONSOLE=y`. Other Linux
+  guests keep the UART console (`ttyS0`, or `ttyAMA0` for `qemu` on arm64).
+- `com.urunc.unikernel.bootInitrd`: An absolute host path to the generic
+  container boot initrd built by
+  `packaging/container-initrd/build-container-initrd.sh`. Its `/init` mounts the
+  container's rootfs, shared into the guest through virtiofs (or 9p). It then
+  becomes the supervisor of the container's command. The supervisor runs the
+  command with the image's environment, user and working directory, and it
+  starts the `urunc exec` agent as a child. Both are in the single static
+  `urunit` binary of the initrd, which is the `/init` entry. The binary comes
+  from [urunit](https://github.com/NOFireAI/urunit), at the commit
+  `packaging/container-initrd/urunit.pin` names. With the
+  two boot annotations set, `unikernelType` defaults to `linux`, `hypervisor`
+  to `qemu` and `mountRootfs` to `true`, and `binary` is not required; the
+  boot annotations are accepted only at runtime (never from `urunc.json`, and
+  the shim does not copy them from an image's annotations or labels) and
+  are mutually exclusive with `binary`, `initrd` and `block`. Both paths must
+  be under a directory of `[runtime] annotation_host_dirs` in the urunc
+  configuration, `/opt/urunc/share/guest` by default, after symlinks are
+  resolved (see [Configuration](../configuration.md#runtime)). The kernel and
+  initrd are mounted read-only inside the monitor's rootfs; the guest boots a
+  private copy of the initrd with only the `urunit` configuration appended.
+
 - `com.urunc.unikernel.solo5NetDev`: The name of the network device that a
   MirageOS unikernel declares for Solo5. The default is `service`.
 - `com.urunc.unikernel.solo5BlkDev`: The name of the block device that a

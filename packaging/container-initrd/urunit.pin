@@ -1,0 +1,28 @@
+# Copyright (c) 2023-2026, Nubificus LTD
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The urunit commit that build-urunit.sh builds for the container boot initrd.
+# build-urunit.sh sources the file, so it holds plain NAME=value lines.
+#
+# A commit on urunit's feat/go-module branch: one early init, /init, on every
+# host, the host name from /urunc-hostname, an agent that queues a burst of
+# exec connections, and EMBED, a program built into urunit, which a stock
+# build leaves out.
+#
+# urunc's go.mod requires github.com/NOFireAI/urunit/go, the host side of the
+# exec protocol, at a pseudo-version of this same commit. TestUrunitPinMatchesGoMod
+# in pkg/unikontainers/unikernels fails when the two name different commits, so
+# move both together.
+URUNIT_REPO=https://github.com/NOFireAI/urunit.git
+URUNIT_REF=4245bf92977de893200e624d04cf2a94d89c62db

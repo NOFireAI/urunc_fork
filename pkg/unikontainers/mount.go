@@ -56,6 +56,24 @@ func setupDevices(monRootfs string, devices []specs.LinuxDevice, needsTAP bool) 
 	return nil
 }
 
+// missingDevices returns the devices of add whose path is in neither have nor
+// an earlier entry of add, so that setupDevices does not create a node twice.
+func missingDevices(have, add []specs.LinuxDevice) []specs.LinuxDevice {
+	seen := make(map[string]bool, len(have)+len(add))
+	for _, dev := range have {
+		seen[dev.Path] = true
+	}
+	var missing []specs.LinuxDevice
+	for _, dev := range add {
+		if seen[dev.Path] {
+			continue
+		}
+		seen[dev.Path] = true
+		missing = append(missing, dev)
+	}
+	return missing
+}
+
 // setupDev sets up one new device in the container's rootfs.
 // This function will get the major and minor number of
 // the device from the host's rootfs and it will replicate the device

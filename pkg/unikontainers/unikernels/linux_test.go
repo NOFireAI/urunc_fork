@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 )
 
@@ -92,7 +93,7 @@ func TestLinuxUrunitArgs(t *testing.T) {
 			t.Parallel()
 			l := &Linux{InitrdConf: true, RootFsType: "virtiofs"}
 			require.NoError(t, l.parseCmdLine(tc.cmdLine))
-			assert.Contains(t, l.buildUrunitConfig(), tc.expected)
+			assert.Contains(t, mustConfig(t, l.buildUrunitConfig), tc.expected)
 
 			cmd, err := l.CommandString()
 			require.NoError(t, err)
@@ -112,7 +113,7 @@ func TestLinuxUrunitLongArgs(t *testing.T) {
 	}
 	l := &Linux{InitrdConf: true, RootFsType: "virtiofs"}
 	require.NoError(t, l.parseCmdLine(cmdLine))
-	conf := l.buildUrunitConfig()
+	conf := mustConfig(t, l.buildUrunitConfig)
 
 	assert.Contains(t, conf, "\nARC:41\n")
 	assert.Equal(t, 41, strings.Count(conf, "\nARV:"))
@@ -121,4 +122,40 @@ func TestLinuxUrunitLongArgs(t *testing.T) {
 	cmd, err := l.CommandString()
 	require.NoError(t, err)
 	assert.True(t, strings.HasSuffix(cmd, " init=/urunit"), "unexpected command line: %s", cmd)
+}
+
+// A container boot runs the urunit of the boot initrd, which reads
+// NUL-terminated records, so values are written verbatim.
+func TestLinuxBuildUrunitConfig(t *testing.T) {
+	t.Parallel()
+
+	l := &Linux{
+		Monitor:       "qemu",
+		ContainerBoot: true,
+		// Values that would break a new line separated configuration.
+		Env: []string{
+			"PATH=/bin",
+			"CERT=-----BEGIN CERTIFICATE-----\nUEE\n-----END CERTIFICATE-----",
+			"UEE_MODE=1",
+		},
+		Blk: []types.BlockDevParams{
+			{ID: "rootfs", MountPoint: "/"},
+			{ID: "vol0", MountPoint: "/data"},
+		},
+		ProcConfig: types.ProcessConfig{UID: 0, GID: 0, WorkDir: "/"},
+	}
+
+	expected := "UES\x00PATH=/bin\x00CERT=-----BEGIN CERTIFICATE-----\nUEE\n-----END CERTIFICATE-----\x00UEE_MODE=1\x00UEE\x00" +
+		"UCS\x00UID:0\x00GID:0\x00WD:/\x00UCE\x00" +
+		"UBS\x00ID:vol0\x00MP:/data\x00UBE\x00"
+	assert.Equal(t, expected, mustConfig(t, l.buildUrunitConfig))
+}
+
+func TestLinuxBuildUrunitConfigEmpty(t *testing.T) {
+	t.Parallel()
+
+	l := &Linux{Monitor: "firecracker", ProcConfig: types.ProcessConfig{WorkDir: "/"}}
+
+	expected := "UES\nUEE\nUCS\nUID:0\nGID:0\nWD:/\nUCE\nUBS\nUBE\n"
+	assert.Equal(t, expected, mustConfig(t, l.buildUrunitConfig))
 }

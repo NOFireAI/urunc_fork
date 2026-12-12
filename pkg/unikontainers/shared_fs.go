@@ -15,14 +15,22 @@
 package unikontainers
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
+	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
 	"github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/urunc-dev/urunc/internal/constants"
 	"github.com/urunc-dev/urunc/pkg/unikontainers/hypervisors"
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
+	"golang.org/x/sys/unix"
 )
 
 // TODO: Find and set the correct size for the tmpfs in the host
@@ -35,13 +43,95 @@ type sharedfsRootfs struct {
 	mountedPath string
 	sfsType     string
 	memory      uint64
+	// bootKernelHost and bootInitrdHost are the host kernel and boot initrd of
+	// a generic container boot (the bootKernel/bootInitrd annotations). When
+	// set, they are mounted read-only into the monitor rootfs so that the
+	// monitor boots them in place of a kernel from the image.
+	bootKernelHost string
+	bootInitrdHost string
+	// containerUID and containerGID are the identity the guest runs the
+	// container process as (Spec.Process.User). virtiofsd runs as this
+	// identity for a non-root container (see preStartCredential).
+	containerUID uint32
+	containerGID uint32
+}
+
+// guestInitStageDir is where the guest's init of a container boot, urunit,
+// copies its own binary and urunit.conf in the container rootfs before it
+// switches into it (URUNIT_STAGED_BIN in urunit).
+const guestInitStageDir = "/run/urunc"
+
+// guestInitMountpoints are the directories of the container rootfs that the
+// guest's init of a container boot mounts on: /dev, /proc and /sys move into
+// the new root, and /tmp gets a tmpfs.
+var guestInitMountpoints = []string{"/dev", "/proc", "/sys", "/tmp"}
+
+func (s sharedfsRootfs) hasContainerBoot() bool {
+	return s.bootKernelHost != "" && s.bootInitrdHost != ""
 }
 
 func (s sharedfsRootfs) preSetup() error {
+	if !s.hasContainerBoot() {
+		return nil
+	}
+
+	// The annotations were validated as clean absolute paths; make sure they
+	// name real files now, so a typo fails at create with a clear message
+	// instead of as a failed mount when the container starts.
+	for key, path := range map[string]string{annotBootKernel: s.bootKernelHost, annotBootInitrd: s.bootInitrdHost} {
+		info, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s must be a regular file, got %s", key, path)
+		}
+	}
+
 	return nil
 }
 
 func (s sharedfsRootfs) postSetup() error {
+	if !s.hasContainerBoot() || s.containerUID == 0 {
+		return nil
+	}
+	// The guest's file server of a non-root container runs as a non-root
+	// identity, which cannot create directories in the root-owned rootfs on
+	// behalf of the guest's init. Create them here.
+	cred := preStartCredential(s.preStartCmd(), specs.User{UID: s.containerUID, GID: s.containerGID})
+	return prepareGuestInitDirs(s.mountedPath, cred.Uid, cred.Gid)
+}
+
+// prepareGuestInitDirs creates, in the container rootfs at rootPath, the
+// directories that the guest's init of a container boot needs before the
+// container process starts. The mount points stay owned by root, as runc
+// creates the mount points of a container. The staging directory is handed to
+// uid:gid, the identity of the guest's file server, so urunit can copy itself
+// there. Every lookup stays inside rootPath, so a symlink of the image cannot
+// point any of them at the host.
+func prepareGuestInitDirs(rootPath string, uid, gid uint32) error {
+	root, err := os.OpenFile(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("could not open the container rootfs %s: %w", rootPath, err)
+	}
+	defer root.Close()
+
+	for _, dir := range guestInitMountpoints {
+		f, err := openMountpoint(root, dir, true)
+		if err != nil {
+			return fmt.Errorf("could not create %s in the container rootfs: %w", dir, err)
+		}
+		f.Close()
+	}
+
+	stage, err := pathrs.MkdirAllHandle(root, guestInitStageDir, 0o755)
+	if err != nil {
+		return fmt.Errorf("could not create %s in the container rootfs: %w", guestInitStageDir, err)
+	}
+	defer stage.Close()
+	if err := unix.Fchownat(int(stage.Fd()), "", int(uid), int(gid), unix.AT_EMPTY_PATH); err != nil {
+		return fmt.Errorf("could not give %s in the container rootfs to %d:%d: %w", guestInitStageDir, uid, gid, err)
+	}
 	return nil
 }
 
@@ -54,6 +144,17 @@ func (s sharedfsRootfs) getMounts() ([]specs.Mount, []StagedMount, error) {
 		mounts = append(mounts, bindMount(s.vfsdConfig.Path, s.vfsdConfig.Path, true, true))
 	}
 	mounts = append(mounts, bindMount(s.mountedPath, containerRootfsMountPath, true, false, "nodev", "nosuid", "noexec"))
+
+	if s.hasContainerBoot() {
+		// Generic container boot: the host kernel and boot initrd are mounted
+		// read-only into the monitor rootfs, next to (not inside) the container
+		// rootfs, which is shared with the guest. The guest boots a private copy
+		// of the initrd (see unikernels.Linux), so the host file is never written.
+		mounts = append(mounts,
+			bindMount(s.bootKernelHost, constants.ContainerBootKernelPath, true, true, "nodev", "nosuid", "noexec"),
+			bindMount(s.bootInitrdHost, constants.ContainerBootInitrdPath, true, true, "nodev", "nosuid", "noexec"),
+		)
+	}
 
 	tmpfsSize := chooseTmpfsSize(s.sfsType, s.memory)
 	mounts = append(mounts, tmpfsMount("/tmp", tmpfsSize))
@@ -101,7 +202,121 @@ func (s sharedfsRootfs) preStartCmd() []string {
 		argv = append(argv, strings.Fields(s.vfsdConfig.Options)...)
 	}
 
+	// No --translate-uid/--translate-gid here: one virtiofsd serves the image
+	// files and the volumes, which can belong to different host users, and a
+	// map onto one of them would run virtiofsd as that user on all of them
+	// (see preStartCredential). virtiofsd runs as the container user, and the
+	// volumes keep their host owners, as with runc. The overlay-block mode,
+	// which serves each volume on its own, maps the container user onto the
+	// volume's owner (see virtiofsIDTranslations).
+
 	return argv
+}
+
+// bindMountOwner is the host uid/gid owning the source of a bind mount that is
+// shared into the guest.
+type bindMountOwner struct {
+	uid uint32
+	gid uint32
+}
+
+// virtiofsIDTranslations builds the virtiofsd --translate-uid/--translate-gid
+// options that map the container's user (gUID/gGID, the identity the guest runs
+// the container process as) onto the host owner of the shared files.
+//
+// A translation applies to the whole share, so it is only used for a share
+// that holds one volume (the overlay-block mode), never for a share with
+// image files, which keep the owners of the image. We pick the first non-root
+// owner among owners. The 1:1 bidirectional map is spelled
+// "map:<guest>:<host>:1" in virtiofsd 1.13+, and virtiofsd then runs as the
+// host owner (see preStartCredential), so it reads and writes the volume as
+// its owner.
+//
+// The uid and gid are chosen independently, since a source may be owned by
+// root:group or user:root. A translation is emitted only when both ends are
+// non-root and they actually differ:
+//   - the container's own id must be non-root: the virtiofsd of a root
+//     container runs as root, which reaches the volume with no map;
+//   - the host owner must be non-root: a root-owned source needs no shift, and
+//     with no non-root owner among the volumes there is nothing to map to.
+func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32) []string {
+	var args []string
+	if gUID != 0 {
+		for _, o := range owners {
+			if o.uid == 0 {
+				continue
+			}
+			if o.uid != gUID {
+				args = append(args, "--translate-uid", fmt.Sprintf("map:%d:%d:1", gUID, o.uid))
+			}
+			break
+		}
+	}
+	if gGID != 0 {
+		for _, o := range owners {
+			if o.gid == 0 {
+				continue
+			}
+			if o.gid != gGID {
+				args = append(args, "--translate-gid", fmt.Sprintf("map:%d:%d:1", gGID, o.gid))
+			}
+			break
+		}
+	}
+	return args
+}
+
+// virtiofsdTranslateSupport caches, per virtiofsd binary, whether it has the
+// --translate-uid/--translate-gid options.
+var virtiofsdTranslateSupport sync.Map
+
+// virtiofsdProbeTimeout bounds how long virtiofsd --help may take.
+const virtiofsdProbeTimeout = 2 * time.Second
+
+// supportedIDTranslations returns args, the --translate-uid/--translate-gid
+// options of virtiofsIDTranslations, when the virtiofsd at path has them. They
+// came in virtiofsd 1.13, and an older virtiofsd exits on them, which would
+// fail the container with no word on why. Without them, the options are left
+// out with a warning: virtiofsd runs as the container user (see
+// preStartCredential), and the container sees its volumes with their host
+// owners, as with runc.
+func supportedIDTranslations(path string, args []string) []string {
+	if len(args) == 0 || virtiofsdTranslates(path) {
+		return args
+	}
+	uniklog.Warnf("virtiofs id-map: %s has no --translate-uid/--translate-gid (virtiofsd 1.13 or newer has), so the container user is not mapped onto the owner of its volumes", path)
+	return nil
+}
+
+// virtiofsdTranslates tells whether the virtiofsd at path lists the
+// --translate-uid option in its --help. The answer is cached per path, size
+// and modification time, so a replaced binary is asked again.
+func virtiofsdTranslates(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	key := virtiofsdProbeKey(path, info)
+	if v, ok := virtiofsdTranslateSupport.Load(key); ok {
+		return v.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), virtiofsdProbeTimeout)
+	defer cancel()
+	// path is the virtiofsd of urunc's configuration, not untrusted input.
+	out, err := exec.CommandContext(ctx, path, "--help").CombinedOutput() //nolint:gosec
+	if err != nil {
+		uniklog.Warnf("virtiofs id-map: could not run %s --help: %v", path, err)
+		return false
+	}
+	ok := strings.Contains(string(out), "--translate-uid")
+	virtiofsdTranslateSupport.Store(key, ok)
+	return ok
+}
+
+// virtiofsdProbeKey is the key of virtiofsdTranslateSupport for the binary at
+// path.
+func virtiofsdProbeKey(path string, info os.FileInfo) string {
+	return fmt.Sprintf("%s\x00%d\x00%d", path, info.Size(), info.ModTime().UnixNano())
 }
 
 func chooseTmpfsSize(sfsType string, mem uint64) string {

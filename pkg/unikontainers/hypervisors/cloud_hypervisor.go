@@ -15,8 +15,17 @@
 package hypervisors
 
 import (
+	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"regexp"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 	"golang.org/x/sys/unix"
@@ -25,6 +34,9 @@ import (
 const (
 	CloudHypervisorVmm    VmmType = "cloud-hypervisor"
 	CloudHypervisorBinary string  = "cloud-hypervisor"
+
+	chPowerButtonURL = "http://localhost/api/v1/vm.power-button"
+	chAPITimeout     = 2 * time.Second
 )
 
 type CloudHypervisor struct {
@@ -32,8 +44,49 @@ type CloudHypervisor struct {
 	binary     string
 }
 
-func (ch *CloudHypervisor) Signal(pid int, signal unix.Signal) error {
+// Signal turns SIGTERM and SIGINT into a press of the guest's power button,
+// so the guest can shut down on its own, and leaves the monitor running: a
+// SIGKILL follows if the guest does not exit in time. The caller passes the
+// control socket only for a guest that acts on the button. Without a control
+// socket, or if the API fails, the monitor gets the signal.
+func (ch *CloudHypervisor) Signal(pid int, signal unix.Signal, ctrlSock string) error {
+	if ctrlSock != "" && (signal == unix.SIGTERM || signal == unix.SIGINT) {
+		err := ch.pressPowerButton(ctrlSock)
+		if err == nil {
+			return nil
+		}
+		vmmLog.Warnf("signalling the monitor instead: %v", err)
+	}
 	return signalProcess(pid, signal)
+}
+
+// pressPowerButton presses the guest's power button through the REST API on
+// socketPath. The guest sees an ACPI power button on x86 and a GPIO power key
+// on arm64, and its init decides what to do with it.
+func (ch *CloudHypervisor) pressPowerButton(socketPath string) error {
+	client := http.Client{
+		Timeout: chAPITimeout,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", socketPath)
+			},
+		},
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, chPowerButtonURL, http.NoBody)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("cloud-hypervisor power button: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("cloud-hypervisor power button: %s", resp.Status)
+	}
+	return nil
 }
 
 func (ch *CloudHypervisor) Stop(pid int) error {
@@ -105,8 +158,13 @@ func (ch *CloudHypervisor) BuildExecCmd(args types.ExecArgs, ukernel types.Unike
 	// Kernel path
 	exArgs = append(exArgs, "--kernel", args.UnikernelPath)
 
-	// Console configuration - disable graphical output
-	exArgs = append(exArgs, "--console", "off", "--serial", "tty")
+	// A guest asking for hvc0 gets a virtio console and no serial port, as
+	// with qemu. Any other guest keeps the serial port on the tty.
+	if wantsVirtioConsole(args.Command) {
+		exArgs = append(exArgs, "--console", "tty", "--serial", "off")
+	} else {
+		exArgs = append(exArgs, "--console", "off", "--serial", "tty")
+	}
 
 	// Seccomp configuration
 	if args.Seccomp {
@@ -119,7 +177,11 @@ func (ch *CloudHypervisor) BuildExecCmd(args types.ExecArgs, ukernel types.Unike
 	if args.Net.TapDev != "" {
 		netCli := ukernel.MonitorNetCli(args.Net.TapDev, args.Net.MAC)
 		if len(netCli) == 0 {
-			// Default network configuration for Cloud Hypervisor
+			// No mtu= here. urunc sets the tap's MTU when it creates the
+			// device, from the interface it redirects, so naming it again
+			// only makes the monitor repeat the work. It cannot: the monitor
+			// runs as the container's user and SIOCSIFMTU needs CAP_NET_ADMIN,
+			// so an image running as anyone but root fails to boot here.
 			netArg := fmt.Sprintf("tap=%s,mac=%s", args.Net.TapDev, args.Net.MAC)
 			exArgs = append(exArgs, "--net", netArg)
 		} else {
@@ -129,6 +191,10 @@ func (ch *CloudHypervisor) BuildExecCmd(args types.ExecArgs, ukernel types.Unike
 
 	// Block device configuration
 	blockArgs := ukernel.MonitorBlockCli()
+	namesImageType := true
+	if len(blockArgs) > 0 {
+		namesImageType = ch.namesImageType()
+	}
 	for _, blockArg := range blockArgs {
 		if len(blockArg.ExactArgs) > 0 {
 			exArgs = append(exArgs, blockArg.ExactArgs...)
@@ -136,6 +202,18 @@ func (ch *CloudHypervisor) BuildExecCmd(args types.ExecArgs, ukernel types.Unike
 			diskArg := "path=" + blockArg.Path
 			if blockArg.ID != "" {
 				diskArg += ",id=" + blockArg.ID
+			}
+			// cloud-hypervisor v54.0 removed image type autodetection and
+			// refuses a --disk that does not name one. What urunc hands it
+			// is a block device or a raw file, never a qcow2, so say so,
+			// the way the qemu path says format=raw, and a guest that writes
+			// a qcow2 header to its disk does not change how it is opened.
+			// The parameter exists since v51.0. An older cloud-hypervisor
+			// rejects it and gets the disk without it, as it detects the
+			// type; urunc refuses the overlay-block root on it (see
+			// CheckRawDiskType).
+			if namesImageType {
+				diskArg += ",image_type=raw"
 			}
 			exArgs = append(exArgs, "--disk", diskArg)
 		}
@@ -159,8 +237,17 @@ func (ch *CloudHypervisor) BuildExecCmd(args types.ExecArgs, ukernel types.Unike
 		// No shared filesystem
 	}
 
-	if args.VAccelType == "vsock" {
+	// Cloud Hypervisor allows a single vsock device, a host unix socket that
+	// multiplexes guest ports. vAccel (guest-initiated) and the exec agent
+	// (host-initiated) share it; both derive the same guest CID from the id.
+	switch {
+	case args.VAccelType == "vsock":
 		vsockArg := fmt.Sprintf("cid=%d,socket=%s/vaccel.sock", args.VSockDevID, args.VSockDevPath)
+		exArgs = append(exArgs, "--vsock", vsockArg)
+	case args.AgentVsockCID != 0:
+		// Container boot: expose the vsock so urunc exec can reach the in-guest
+		// agent by connecting to this socket and asking for the agent port.
+		vsockArg := fmt.Sprintf("cid=%d,socket=%s", args.AgentVsockCID, args.AgentVsockUDS)
 		exArgs = append(exArgs, "--vsock", vsockArg)
 	}
 
@@ -179,4 +266,95 @@ func (ch *CloudHypervisor) BuildExecCmd(args types.ExecArgs, ukernel types.Unike
 // PreExec performs pre-execution setup. Cloud Hypervisor has no special pre-exec requirements.
 func (ch *CloudHypervisor) PreExec(_ types.ExecArgs) error {
 	return nil
+}
+
+// chImageTypeMajor is the first major version of cloud-hypervisor whose --disk
+// takes image_type.
+const chImageTypeMajor = 51
+
+// chVersionProbeTimeout bounds how long cloud-hypervisor --version may take.
+const chVersionProbeTimeout = 2 * time.Second
+
+// chVersionRe finds the version in the output of cloud-hypervisor --version,
+// such as "cloud-hypervisor v52.0.0".
+var chVersionRe = regexp.MustCompile(`(?:^|\s)v?(\d+)\.(\d+)`)
+
+// chVersion is a cloud-hypervisor version, as far as urunc needs it.
+type chVersion struct {
+	major, minor int
+}
+
+// chVersions caches, per cloud-hypervisor binary, the version it reports.
+var chVersions sync.Map
+
+// cloudHypervisorVersion returns the version that the cloud-hypervisor at path
+// reports with --version, and false when it cannot tell. The answer is cached
+// per path, size and modification time, so a replaced binary is asked again.
+func cloudHypervisorVersion(path string) (chVersion, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return chVersion{}, false
+	}
+	key := chVersionKey(path, info)
+	if v, ok := chVersions.Load(key); ok {
+		return v.(chVersion), true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), chVersionProbeTimeout)
+	defer cancel()
+	// path is the cloud-hypervisor of urunc's configuration, not untrusted input.
+	out, err := exec.CommandContext(ctx, path, "--version").Output() //nolint:gosec
+	if err != nil {
+		vmmLog.Warnf("could not run %s --version: %v", path, err)
+		return chVersion{}, false
+	}
+	m := chVersionRe.FindStringSubmatch(string(out))
+	if m == nil {
+		vmmLog.Warnf("no version in the output of %s --version: %q", path, strings.TrimSpace(string(out)))
+		return chVersion{}, false
+	}
+	major, err1 := strconv.Atoi(m[1])
+	minor, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil {
+		return chVersion{}, false
+	}
+	v := chVersion{major: major, minor: minor}
+	chVersions.Store(key, v)
+	return v, true
+}
+
+// chVersionKey is the key of chVersions for the binary at path.
+func chVersionKey(path string, info os.FileInfo) string {
+	return fmt.Sprintf("%s\x00%d\x00%d", path, info.Size(), info.ModTime().UnixNano())
+}
+
+// namesImageType reports whether the --disk of this cloud-hypervisor takes
+// image_type. One whose version urunc cannot tell is taken to take it, so an
+// older one refuses the disk rather than detecting its type.
+func (ch *CloudHypervisor) namesImageType() bool {
+	v, ok := cloudHypervisorVersion(ch.binaryPath)
+	if !ok || v.major >= chImageTypeMajor {
+		return true
+	}
+	vmmLog.Warnf("cloud-hypervisor %s is v%d.%d, older than v%d.0, and gets its disks without image_type=raw: it detects their type", ch.binaryPath, v.major, v.minor, chImageTypeMajor)
+	return false
+}
+
+// CheckRawDiskType returns an error when vmm cannot be told that a disk is raw.
+// A guest that writes a qcow2 header to such a disk makes the monitor open it
+// as a qcow2 image on the next boot, so a disk that the guest writes and that
+// outlives the boot, such as the upper of an overlay-block root, needs it.
+// Only a cloud-hypervisor older than v51.0 cannot be told. One whose version
+// urunc cannot tell passes, since it gets image_type=raw and refuses it if it
+// is older.
+func CheckRawDiskType(vmm types.VMM) error {
+	ch, ok := vmm.(*CloudHypervisor)
+	if !ok {
+		return nil
+	}
+	v, ok := cloudHypervisorVersion(ch.binaryPath)
+	if !ok || v.major >= chImageTypeMajor {
+		return nil
+	}
+	return fmt.Errorf("cloud-hypervisor %s is v%d.%d: a disk that the guest writes needs v%d.0 or newer, which can be told that the disk is raw (image_type=raw)",
+		ch.binaryPath, v.major, v.minor, chImageTypeMajor)
 }

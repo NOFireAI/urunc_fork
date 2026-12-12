@@ -108,7 +108,7 @@ func TestKillProcessRefusesInvalidPid(t *testing.T) {
 
 func TestVMMSignalStopRefuseInvalidPid(t *testing.T) {
 	vmms := map[string]interface {
-		Signal(int, unix.Signal) error
+		Signal(int, unix.Signal, string) error
 		Stop(int) error
 	}{
 		"cloud-hypervisor": &CloudHypervisor{},
@@ -121,8 +121,8 @@ func TestVMMSignalStopRefuseInvalidPid(t *testing.T) {
 	for name, vmm := range vmms {
 		for _, pid := range []int{-1, 0} {
 			calls := stubSysKill(t)
-			assert.Error(t, vmm.Signal(pid, unix.SIGKILL), "%s Signal(%d, SIGKILL)", name, pid)
-			assert.Error(t, vmm.Signal(pid, unix.SIGTERM), "%s Signal(%d, SIGTERM)", name, pid)
+			assert.Error(t, vmm.Signal(pid, unix.SIGKILL, ""), "%s Signal(%d, SIGKILL)", name, pid)
+			assert.Error(t, vmm.Signal(pid, unix.SIGTERM, ""), "%s Signal(%d, SIGTERM)", name, pid)
 			assert.Error(t, vmm.Stop(pid), "%s Stop(%d)", name, pid)
 			assert.Empty(t, *calls, "%s pid %d", name, pid)
 		}
@@ -134,4 +134,23 @@ func TestSignalProcessReachesSysKill(t *testing.T) {
 	pid := os.Getpid()
 	assert.NoError(t, signalProcess(pid, 0))
 	assert.Equal(t, [][2]int{{pid, 0}}, *calls)
+}
+
+func TestWantsVirtioConsole(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		cmdline string
+		want    bool
+	}{
+		{"panic=-1 console=hvc0 8250.nr_uarts=0 root=/dev/vda rw rdinit=/init -- /bin/sh", true},
+		{"panic=-1 console=ttyS0 root=/dev/vda rw init=/bin/sh -- -c true", false},
+		{"panic=-1 console=ttyAMA0", false},
+		{"console=ttyS0 init=/bin/echo -- console=hvc0", false},
+		{"console=hvc01", false},
+		{"", false},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.want, wantsVirtioConsole(c.cmdline), c.cmdline)
+	}
 }

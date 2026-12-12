@@ -53,6 +53,7 @@ header:
     bash:
       extensions:
         - ".sh"
+        - ".pin"
     python:
       extensions:
         - ".py"

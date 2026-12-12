@@ -232,16 +232,18 @@ func TestFreeBSDBuildUrunitConfig(t *testing.T) {
 		},
 		ProcConfig: types.ProcessConfig{UID: 1001, GID: 1001, WorkDir: "/tmp"},
 	}
-	conf := f.buildUrunitConfig()
+	conf := mustConfig(t, f.buildUrunitConfig)
 
 	assert.Equal(t, 0, len(conf)%blockSectorSize, "config must be a whole number of sectors")
+	// The image brings its own urunit, so the records end with new lines,
+	// which every urunit reads.
 	expectedHead := "UES\nPATH=/bin:/sbin\nFOO=bar\nUEE\n" +
 		"UCS\nUID:1001\nGID:1001\nWD:/tmp\nARC:3\nARV:/rescue/sh\nARV:-c\nARV:echo hello world\nUCE\n" +
 		"UBS\nID:FCvol0\nMP:/data\nUBE\n" +
 		"UNS\nIP:172.17.0.2\nGW:172.17.0.1\nMSK:255.255.0.0\nUNE\n" +
 		"PAD\n"
-	assert.True(t, strings.HasPrefix(conf, expectedHead), "unexpected config:\n%s", conf)
-	assert.Equal(t, "", strings.Trim(conf[len(expectedHead):], "\n"), "padding must be newlines only")
+	assert.True(t, strings.HasPrefix(conf, expectedHead), "unexpected config:\n%q", conf)
+	assert.Equal(t, "", strings.Trim(conf[len(expectedHead):], "\n"), "padding must be new lines only")
 }
 
 func TestFreeBSDUsesUrunit(t *testing.T) {

@@ -26,3 +26,41 @@ const MonitorRootfsDirName = "monRootfs"
 // VAccelMountPath is the directory inside the monitor rootfs with the vAccel
 // unix sockets: the agent's socket from the host and the monitor's own one.
 const VAccelMountPath = "/vaccel"
+
+// ContainerBootDir is the directory inside the monitor rootfs that holds the
+// boot files of a generic container boot: the host kernel and boot initrd are
+// bind-mounted read-only here, and the per-container initrd is written next to
+// them. It is a sibling of ContainerRootfsMountPath and never shared with the
+// guest, so the boot files do not leak into the container's rootfs.
+const ContainerBootDir = "/urunc-boot"
+
+// ContainerBootKernelPath is the monitor rootfs path of the host kernel
+// selected with the bootKernel annotation.
+const ContainerBootKernelPath = ContainerBootDir + "/kernel"
+
+// ContainerBootInitrdPath is the monitor rootfs path of the host boot initrd
+// selected with the bootInitrd annotation. It is mounted read-only, since the
+// same file is shared by every container booting from it.
+const ContainerBootInitrdPath = ContainerBootDir + "/initrd"
+
+// ContainerBootGuestInitrdPath is the initrd the guest actually boots: a
+// private copy of ContainerBootInitrdPath with the urunit configuration of this
+// container appended to it.
+const ContainerBootGuestInitrdPath = ContainerBootDir + "/initrd.urunc"
+
+// MonitorSockDir is where, inside the monitor rootfs, the monitor binds the
+// sockets it creates for itself. urunc runs the monitor as the container
+// image's user and the rootfs root belongs to root, so for a monitor that
+// binds a socket here urunc creates this directory and gives it to that user
+// before dropping privilege. A monitor control socket (socket_path) placed
+// here needs no directory of its own.
+const MonitorSockDir = "/run/urunc"
+
+// AgentVsockUDSPath is the monitor-rootfs path of the vsock unix socket that
+// firecracker and cloud-hypervisor create for the in-guest exec agent.
+// Unlike qemu, which reaches a guest's vsock through the host's
+// /dev/vhost-vsock, these monitors serve vsock over this host unix socket,
+// and urunc exec asks for the agent's guest port with a "CONNECT <port>"
+// line. The path is relative to the pivoted monitor rootfs, so the host path
+// is <monRootfs>/run/urunc/urunc-agent.vsock.
+const AgentVsockUDSPath = MonitorSockDir + "/urunc-agent.vsock"

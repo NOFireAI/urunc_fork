@@ -41,7 +41,7 @@ func ExecMonitor(metrics m.Writer) error {
 
 	ms, err := LoadMonitorSpec(pivotedRoot)
 	if err != nil {
-		sigErr := signalReady(false)
+		sigErr := signalReady(false, false)
 		if sigErr != nil {
 			uniklog.WithError(sigErr).Error("failed to signal the failed start")
 		}
@@ -49,10 +49,10 @@ func ExecMonitor(metrics m.Writer) error {
 	}
 	metrics.Capture(m.TS14)
 
-	err = runMonitor(metrics, ms)
+	netOwner, err := runMonitor(metrics, ms)
 	if err != nil {
 		uniklog.WithError(err).Error("setting up execution environment for monitor")
-		sigErr := signalReady(false)
+		sigErr := signalReady(false, netOwner)
 		if sigErr != nil {
 			uniklog.WithError(sigErr).Error("failed to signal the failed start")
 		}
@@ -64,29 +64,33 @@ func ExecMonitor(metrics m.Writer) error {
 }
 
 // runMonitor sets up the monitor's network and guest command, drops to the
-// container user and execve's the monitor. Every failure returns to caller
-// On success it does not return.
-func runMonitor(metrics m.Writer, ms monitorSpec) error {
+// container user and execve's the monitor. Every failure returns to caller,
+// with netOwner set when the setup made the tap before it failed. On success
+// it does not return.
+func runMonitor(metrics m.Writer, ms monitorSpec) (netOwner bool, err error) {
 	// The monitor's environment is not carried in the spec: libcontainer already
 	// gave this process the environment it configured for the monitor.
 	ms.ExecArgs.Environment = os.Environ()
 
 	unikernel, err := unikernels.New(ms.UnikernelType)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 
 	// TODO simplify this
 	monitorsConfig := map[string]types.MonitorConfig{ms.MonitorType: ms.MonitorCfg}
 	vmm, err := hypervisors.NewVMM(hypervisors.VmmType(ms.MonitorType), monitorsConfig)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 
 	netArgs, err := SetupNet(vmm.UsesTUNTAP(), ms.NetworkType, ms.User.UID, ms.User.GID)
 	if err != nil {
-		return fmt.Errorf("failed to setup network: %w", err)
+		return false, fmt.Errorf("failed to setup network: %w", err)
 	}
+	// Delete removes the tap only for the container that made it; signalReady
+	// reports it to "urunc start", which records it.
+	netOwner = netArgs.TapDev != ""
 	metrics.Capture(m.TS16)
 	// SetupNet does not resolve DNS; carry the server resolved at spec build.
 	netArgs.DNSServer = ms.DNSServer
@@ -101,25 +105,25 @@ func runMonitor(metrics m.Writer, ms monitorSpec) error {
 	if !ms.GuestParams.ContainerBoot {
 		ms.ExecArgs.UnikernelPath, err = confineToContainerRootfs(ms.ExecArgs.UnikernelPath)
 		if err != nil {
-			return err
+			return netOwner, err
 		}
 		ms.ExecArgs.InitrdPath, err = confineToContainerRootfs(ms.ExecArgs.InitrdPath)
 		if err != nil {
-			return err
+			return netOwner, err
 		}
 	}
 	ms.ExecArgs.SnapshotPath, err = confineToContainerRootfs(ms.ExecArgs.SnapshotPath)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 	ms.GuestParams.Block, err = confineBlockSources(ms.GuestParams.Block)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 
 	ms.ExecArgs.Command, err = buildUnikernelCommand(unikernel, ms.GuestParams)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 
 	// Spawn virtiofsd before the drop below, as Exec does, as the identity
@@ -133,20 +137,22 @@ func runMonitor(metrics m.Writer, ms monitorSpec) error {
 		}
 	}()
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 
 	// The monitor binds its vsock multiplexer socket after the drop below.
 	// Give it a directory of its own first, as Exec does.
-	if err = makeMonitorSockDir(ms.User); err != nil {
-		return err
+	if needsMonitorSockDir(hypervisors.VmmType(ms.MonitorType), ms.ExecArgs, vmm.SupportsControlSocket()) {
+		if err = makeMonitorSockDir(ms.User); err != nil {
+			return netOwner, err
+		}
 	}
 
 	// Drop to the container user, which also clears the capabilities the tap
 	// device needed. From here on the monitor runs unprivileged.
 	err = setupUser(ms.User)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 	metrics.Capture(m.TS17)
 
@@ -154,22 +160,22 @@ func runMonitor(metrics m.Writer, ms monitorSpec) error {
 	// it and a non-root monitor can bind there. The monitor creates the socket.
 	if vmm.SupportsControlSocket() && ms.ExecArgs.SocketPath != "" {
 		if err = prepareControlSocket(ms.ExecArgs.SocketPath); err != nil {
-			return err
+			return netOwner, err
 		}
 	}
 
 	execCmd, err := vmm.BuildExecCmd(ms.ExecArgs, unikernel)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 
 	// Report a successful setup to "urunc start" over the ready pipe, only after
 	// the command has been built. signalReady closes the pipe, so it is not left
 	// open in the monitor after the execve.
-	err = signalReady(true)
+	err = signalReady(true, netOwner)
 	if err != nil {
-		return err
+		return netOwner, err
 	}
 
-	return execMonitor(metrics, vmm, ms.ExecArgs, execCmd)
+	return netOwner, execMonitor(metrics, vmm, ms.ExecArgs, execCmd)
 }

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/urunc-dev/urunc/internal/constants"
+	"github.com/vishvananda/netlink"
 )
 
 var StaticIPAddr = fmt.Sprintf("%s/24", constants.StaticNetworkTapIP)
@@ -88,20 +89,36 @@ func setNATRule(iface string, sourceIP string) error {
 	return nil
 }
 
+// NetworkSetup claims the current netns for the guest and gives it tap0_urunc
+// with a NAT rule. It returns ErrNetnsInUse when another guest's setup or
+// monitor holds the claim, or a monitor is attached to tap0_urunc. On success
+// the claim is kept for InheritNetnsClaim to hand to the monitor.
 func (n StaticNetwork) NetworkSetup(uid uint32, gid uint32) (*UnikernelNetworkInfo, error) {
+	return withNetnsClaim(func() (*UnikernelNetworkInfo, error) {
+		return n.setup(uid, gid)
+	})
+}
+
+// setup does the work of NetworkSetup, which holds the namespace's claim.
+func (n StaticNetwork) setup(uid uint32, gid uint32) (*UnikernelNetworkInfo, error) {
 	newTapName := strings.ReplaceAll(DefaultTap, "X", "0")
 	addTCRules := false
+	// A tap0_urunc left by a monitor that has exited is set up again. One
+	// with carrier has a monitor attached.
+	if tapAttached(newTapName) {
+		return nil, ErrNetnsInUse
+	}
 	redirectLink, err := discoverContainerIface()
 	if err != nil {
-		netlog.Errorf("failed to find container interface, (unikernel may have been spawned using ctr): %v", err)
-		return nil, err
+		return nil, fmt.Errorf("failed to find container interface (unikernel may have been spawned using ctr): %w", err)
 	}
 	newTapDevice, err := networkSetup(newTapName, StaticIPAddr, redirectLink, addTCRules, uid, gid)
 	if err != nil {
 		return nil, err
 	}
-	err = setNATRule(redirectLink.Attrs().Name, StaticIPAddr)
+	err = setNATRuleFn(redirectLink.Attrs().Name, StaticIPAddr)
 	if err != nil {
+		rollbackTap(newTapDevice, redirectLink, false)
 		return nil, err
 	}
 	return &UnikernelNetworkInfo{
@@ -114,4 +131,14 @@ func (n StaticNetwork) NetworkSetup(uid uint32, gid uint32) (*UnikernelNetworkIn
 			MAC:            redirectLink.Attrs().HardwareAddr.String(),
 		},
 	}, nil
+}
+
+// setNATRuleFn is the seam the setup rollback tests replace.
+var setNATRuleFn = setNATRule
+
+// tapAttached reports whether the tap device name exists and a monitor is
+// attached to it. Tests replace it.
+var tapAttached = func(name string) bool {
+	link, err := netlink.LinkByName(name)
+	return err == nil && tapInUse(link)
 }

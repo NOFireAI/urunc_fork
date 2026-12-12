@@ -33,8 +33,14 @@ type IPCMessage string
 const (
 	// readyPipeName is the FIFO in the container's state dir (BaseDir).
 	readyPipeName = "urunc-ready.fifo"
-	// readyOK is the byte the urunc monitor process writes on a successful setup.
-	readyOK byte = 0
+	// readyOK is the status the urunc monitor process writes on a successful
+	// setup, and readyFailed the one it writes on a failed setup.
+	readyOK     byte = 0
+	readyFailed byte = 1
+	// readyNetOwner is set in either status when the monitor's setup made the
+	// tap of the container's network namespace. The monitor cannot reach the
+	// state dir, so "urunc start" records it there for Delete.
+	readyNetOwner byte = 0x80
 	// ReadyPipeFD is the descriptor the FIFO's write end lands on inside
 	// the urunc monitor process.The ready pipe is passed as the single,
 	// first ExtraFile so it is always fd 3. All other files are placed after it.
@@ -250,7 +256,10 @@ func (u *Unikontainer) closeReadReadyPipe() error {
 
 // awaitReadyPipe blocks until the urunc monitor process reports the outcome of its setup
 // over the ready FIFO. A single readyOK byte means success; any other byte, a read
-// error, or EOF (the monitor exited before reporting) means failure.
+// error, or EOF (the monitor exited before reporting) means failure. A byte with
+// readyNetOwner set records the container as the owner of its tap (see
+// markNetOwner), whatever the outcome, since a failed setup can leave the tap
+// behind too.
 func (u *Unikontainer) awaitReadyPipe() error {
 	buf := make([]byte, 1)
 
@@ -261,24 +270,41 @@ func (u *Unikontainer) awaitReadyPipe() error {
 		}
 		return fmt.Errorf("failed to read from the ready pipe: %w", err)
 	}
-	// buf is make([]byte, 1); index 0 is a valid value
-	if n != 1 || buf[0] != readyOK { //nolint:gosec
+	if n != 1 {
+		return fmt.Errorf("the monitor reported a failed start")
+	}
+	status := buf[0]
+	if status&readyNetOwner != 0 {
+		err = markNetOwner(u.BaseDir)
+		if err != nil {
+			return fmt.Errorf("failed to record the network owner: %w", err)
+		}
+	}
+	if status&^readyNetOwner != readyOK {
 		return fmt.Errorf("the monitor reported a failed start")
 	}
 
 	return nil
 }
 
-// signalReady reports the outcome of the monitor setup to "urunc start" over the
-// ready FIFO inherited, then closes it so it is not left open in the
-// monitor.
-func signalReady(ok bool) error {
-	status := byte(1)
+// readyStatus is the byte signalReady writes for the outcome ok of the monitor
+// setup, and for netOwner, whether that setup made the tap.
+func readyStatus(ok, netOwner bool) byte {
+	status := readyFailed
 	if ok {
 		status = readyOK
 	}
+	if netOwner {
+		status |= readyNetOwner
+	}
+	return status
+}
 
-	_, werr := syscall.Write(ReadyPipeFD, []byte{status})
+// signalReady reports the outcome of the monitor setup to "urunc start" over the
+// ready FIFO inherited, then closes it so it is not left open in the
+// monitor. netOwner reports that the setup made the tap.
+func signalReady(ok, netOwner bool) error {
+	_, werr := syscall.Write(ReadyPipeFD, []byte{readyStatus(ok, netOwner)})
 	cerr := syscall.Close(ReadyPipeFD)
 
 	return errors.Join(werr, cerr)

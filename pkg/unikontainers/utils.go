@@ -49,6 +49,9 @@ const (
 	initPidFilename   = "init.pid"
 	uruncJSONFilename = "urunc.json"
 	rootfsDirName     = "rootfs"
+	// netOwnerFilename marks a container whose setup made the tap of its
+	// network namespace.
+	netOwnerFilename = "net-owner"
 )
 
 // maxResolvConfSize bounds how much of the file mounted at /etc/resolv.conf
@@ -665,4 +668,17 @@ func getDNSServer(mounts []specs.Mount) string {
 
 	uniklog.Warnf("no usable IPv4 nameserver found in %s; the guest will use the default DNS server", resolvConf)
 	return ""
+}
+
+// markNetOwner records in baseDir that the container's setup made the tap of
+// its network namespace, for Delete to remove it.
+func markNetOwner(baseDir string) error {
+	return os.WriteFile(filepath.Join(baseDir, netOwnerFilename), nil, 0o600)
+}
+
+// ownsNet reports whether markNetOwner recorded the container in baseDir as
+// the one that made the tap of its network namespace.
+func ownsNet(baseDir string) bool {
+	_, err := os.Lstat(filepath.Join(baseDir, netOwnerFilename))
+	return err == nil
 }

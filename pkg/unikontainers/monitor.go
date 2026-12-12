@@ -130,7 +130,7 @@ func runMonitor(metrics m.Writer, ms monitorSpec) (netOwner bool, err error) {
 	// preStartCredential picks for it, and relax the mode of its vhost-user
 	// socket for the monitor. If the monitor does not start, stop what was
 	// spawned.
-	preStart, err := startPreStartCmds([][]string{ms.PreStartCmd}, ms.User, 5*time.Second)
+	preStart, err := startPreStartCmds(append([][]string{ms.PreStartCmd}, ms.PreStartCmds...), ms.User, 5*time.Second)
 	defer func() {
 		if err != nil {
 			stopProcesses(preStart)

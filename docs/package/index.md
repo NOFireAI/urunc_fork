@@ -102,7 +102,8 @@ Apart from the above, `urunc` accepts the following optional annotations:
   to `qemu` and `mountRootfs` to `true`, and `binary` is not required; the
   boot annotations are accepted only at runtime (never from `urunc.json`, and
   the shim does not copy them from an image's annotations or labels) and
-  are mutually exclusive with `binary`, `initrd` and `block`. Both paths must
+  are mutually exclusive with `binary`, `initrd` and `block`, as annotations
+  or in the image's `urunc.json`. Both paths must
   be under a directory of `[runtime] annotation_host_dirs` in the urunc
   configuration, `/opt/urunc/share/guest` by default, after symlinks are
   resolved (see [Configuration](../configuration.md#runtime)). The kernel and
@@ -140,8 +141,35 @@ Apart from the above, `urunc` accepts the following optional annotations:
   runc does: its user, environment and working directory. `--user` replaces
   the uid, and the gid when it names one, `--env` adds to the environment,
   and `--cwd` replaces the working directory. The process gets a tty only
-  with `--tty`.
+  with `--tty`. The agent takes the user as `uid:gid` only and gives the
+  process the supplementary groups its uid has in the guest's `/etc/group`.
+  The additional gids of the process, such as a pod's `supplementalGroups`
+  or `fsGroup`, do not reach it, and `urunc exec` logs a warning when it
+  drops them.
 
+- `com.urunc.unikernel.rootfsMode`: How a generic container boot gets its
+  root. The only value is `overlay-block`, on hvi, cloud-hypervisor (v51.0
+  or newer) or qemu, with the overlayfs snapshotter. urunc builds a read-only ext4 image of the
+  container image with `mke2fs -d` and caches it per image, in
+  `runtime.rootfs_cache`. It also creates a sparse 16 GiB ext4 upper in the
+  container's snapshot directory, so the upper lives as long as the container
+  and survives a restart. The upper sits next to the snapshot's `fs`
+  directory, not in it, since a file in `fs` would show in the container's
+  rootfs and in an image committed from it. containerd reports the size of
+  the writable layer from `fs` alone, so what the guest writes to its root
+  does not count towards a pod's `ephemeral-storage` limit: each container can
+  add up to 16 GiB on the node's disk, which only the node's disk pressure
+  eviction sees. The guest gets the two as disks with the serials
+  `disk0` (read-only) and `disk1`, and `/init` mounts them as an overlay. It
+  learns this from the `/urunc-rootfs-lower` and `/urunc-rootfs-upper` files
+  urunc appends to the initrd, and the kernel command line has no `root=`.
+  Each directory volume becomes its own virtio-fs export, with one virtiofsd
+  each and a read-only bind for a read-only volume. Its mount point is
+  resolved in the container rootfs, following the image's symlinks as runc
+  does, and one that resolves to the root is refused. `/etc/resolv.conf`,
+  `/etc/hosts` and `/etc/hostname` go in as initrd files. Any other file
+  volume is left out with a warning. A failure to build or attach either
+  disk fails the container. There is no fallback to another rootfs.
 - `com.urunc.unikernel.netSocket`, `com.urunc.unikernel.netAddress` and
   `com.urunc.unikernel.netGateway`: Put the guest on a user-mode network
   gateway, such as `hull network-gateway`, instead of the network of the

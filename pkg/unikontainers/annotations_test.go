@@ -1310,6 +1310,7 @@ func TestHostAnnotationsAreTheSpecOnlyKeys(t *testing.T) {
 		"RPCAddress": annotRPCAddress,
 		"BootKernel": annotBootKernel,
 		"BootInitrd": annotBootInitrd,
+		"RootfsMode": annotRootfsMode,
 		"NetSocket":  annotNetSocket,
 		"NetAddress": annotNetAddress,
 		"NetGateway": annotNetGateway,
@@ -1328,4 +1329,69 @@ func TestHostAnnotationsAreTheSpecOnlyKeys(t *testing.T) {
 		specOnly = append(specOnly, key)
 	}
 	assert.ElementsMatch(t, specOnly, constants.HostAnnotations)
+}
+
+// The boot annotations make a spec valid on their own, so GetUnikernelConfig
+// also reads urunc.json then, and refuses an image that ships a unikernel of
+// its own there. An image without one, or whose urunc.json names none, boots.
+func TestGetUnikernelConfigBootRefusesAnImageUnikernel(t *testing.T) {
+	t.Parallel()
+
+	enc := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	bundleWith := func(t *testing.T, jsonConf map[string]string) string {
+		t.Helper()
+		bundle := t.TempDir()
+		rootfsDir := filepath.Join(bundle, rootfsDirName)
+		require.NoError(t, os.Mkdir(rootfsDir, 0o755))
+		if jsonConf != nil {
+			data, err := json.Marshal(jsonConf)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(rootfsDir, uruncJSONFilename), data, 0o600))
+		}
+		return bundle
+	}
+	spec := func() *specs.Spec {
+		return &specs.Spec{
+			Root: &specs.Root{Path: rootfsDirName},
+			Annotations: map[string]string{
+				annotBootKernel: "/opt/urunc/boot/bzImage",
+				annotBootInitrd: "/opt/urunc/boot/container-initrd",
+			},
+		}
+	}
+	base := map[string]string{
+		annotType:       enc(unikernels.LinuxUnikernel),
+		annotHypervisor: enc(string(hypervisors.QemuVmm)),
+	}
+	with := func(k, v string) map[string]string {
+		m := maps.Clone(base)
+		m[k] = enc(v)
+		return m
+	}
+
+	for name, jsonConf := range map[string]map[string]string{
+		"a binary":      with(annotBinary, "/unikernel/vmlinux"),
+		"an initrd":     with(annotInitrd, "/unikernel/initrd"),
+		"a block image": with(annotBlock, "/unikernel/rootfs.ext4"),
+	} {
+		_, err := GetUnikernelConfig(bundleWith(t, jsonConf), spec())
+		require.ErrorContains(t, err, "mutually exclusive with the unikernel the image ships in "+uruncJSONFilename, name)
+	}
+
+	for name, jsonConf := range map[string]map[string]string{
+		"no urunc.json":               nil,
+		"a urunc.json with no kernel": base,
+	} {
+		conf, err := GetUnikernelConfig(bundleWith(t, jsonConf), spec())
+		require.NoError(t, err, name)
+		assert.Equal(t, "/opt/urunc/boot/bzImage", conf.BootKernel, name)
+		assert.Empty(t, conf.UnikernelBinary, name)
+	}
+
+	// A urunc.json that can not be read is an error, as without the boot
+	// annotations.
+	bundle := bundleWith(t, nil)
+	require.NoError(t, os.WriteFile(filepath.Join(bundle, rootfsDirName, uruncJSONFilename), []byte("{"), 0o600))
+	_, err := GetUnikernelConfig(bundle, spec())
+	require.ErrorContains(t, err, "failed to read "+uruncJSONFilename)
 }

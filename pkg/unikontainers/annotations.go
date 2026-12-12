@@ -54,6 +54,7 @@ const (
 	annotMountRootfs     = "com.urunc.unikernel.mountRootfs"
 	annotBootKernel      = "com.urunc.unikernel.bootKernel"
 	annotBootInitrd      = "com.urunc.unikernel.bootInitrd"
+	annotRootfsMode      = "com.urunc.unikernel.rootfsMode"
 	annotNetDev          = "com.urunc.unikernel.solo5NetDev"
 	annotBlkDev          = "com.urunc.unikernel.solo5BlkDev"
 	annotVAccel          = "com.urunc.unikernel.vAccel"
@@ -135,6 +136,11 @@ type UnikernelConfig struct {
 	// vAccel annotations, come only from the spec and never from urunc.json.
 	BootKernel string `json:"-"`
 	BootInitrd string `json:"-"`
+	// RootfsMode selects how a generic container boot gets its root. Empty
+	// keeps the default, the container rootfs shared over virtio-fs or as a
+	// block device. RootfsModeOverlayBlock boots it from a read-only ext4
+	// image of the container image and a writable ext4 upper, as two disks.
+	RootfsMode string `json:"-"`
 	// NetSocket, NetAddress and NetGateway put the guest on a user-mode
 	// network gateway instead of the container's network namespace: the
 	// monitor joins the gateway through the host socket NetSocket names, and
@@ -146,6 +152,11 @@ type UnikernelConfig struct {
 	NetAddress string `json:"-"`
 	NetGateway string `json:"-"`
 }
+
+// RootfsModeOverlayBlock is the rootfsMode annotation value of an overlay
+// root on two disks: a read-only lower built from the image, cached per
+// image, and a writable upper per container.
+const RootfsModeOverlayBlock = "overlay-block"
 
 // solo5DevNameRe constrains the valid values of a network or block device
 // identifier for Solo5 guests when received from the annotations.
@@ -202,30 +213,22 @@ func GetUnikernelConfig(bundleDir string, spec *specs.Spec) (*UnikernelConfig, e
 	err := conf.validate()
 	if err == nil {
 		// TODO: in case of urunc executed without shim, the annotations would remain encoded
+		if conf.hasContainerBoot() {
+			// The boot annotations make the spec valid on their own, so
+			// an image that ships a unikernel through urunc.json is
+			// refused here.
+			if err = refuseImageUnikernel(bundleDir, spec); err != nil {
+				return nil, err
+			}
+		}
 		return conf, nil
 	}
 
 	// Failed to fetch urunc annotations from spec, fallback to urunc.json
 	uniklog.Info("failed to fetch urunc annotations from spec, fallback to urunc.json")
-	rootFSDir := spec.Root.Path
-	if !filepath.IsAbs(rootFSDir) {
-		rootFSDir = filepath.Join(bundleDir, rootFSDir)
-	}
-	jsonConf, err := getConfigFromJSON(rootFSDir)
-	if errors.Is(err, ErrNotUnikernel) {
-		return nil, ErrNotUnikernel
-	}
+	jsonConf, err := readUruncJSON(bundleDir, spec)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read %s: %w", uruncJSONFilename, err)
-	}
-
-	// urunc.json exists, so the image asks for a urunc container, and a
-	// bad value fails the create instead of handing the container to runc.
-	// urunc.json holds its values base64-encoded, and validate() looks at
-	// the hypervisor's value, so decode first.
-	err = jsonConf.decode()
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode %s: %w", uruncJSONFilename, err)
+		return nil, err
 	}
 
 	err = jsonConf.validate()
@@ -246,17 +249,66 @@ func GetUnikernelConfig(bundleDir string, spec *specs.Spec) (*UnikernelConfig, e
 	if ports := spec.Annotations[annotHyperlightPorts]; ports != "" {
 		jsonConf.HyperlightPorts = ports
 	}
-	// The boot annotations are host paths and therefore runtime specific too.
-	// Carry them so that validateValues can reject them for an image that also
-	// ships its own unikernel through urunc.json.
-	jsonConf.BootKernel = spec.Annotations[annotBootKernel]
-	jsonConf.BootInitrd = spec.Annotations[annotBootInitrd]
+	// The boot annotations are host paths and therefore runtime specific
+	// too. A spec with either one is valid above, so here they are unset,
+	// and a rootfsMode without them is refused in validateValues.
+	jsonConf.RootfsMode = spec.Annotations[annotRootfsMode]
 	// The gateway annotations are host settings too.
 	jsonConf.NetSocket = spec.Annotations[annotNetSocket]
 	jsonConf.NetAddress = spec.Annotations[annotNetAddress]
 	jsonConf.NetGateway = spec.Annotations[annotNetGateway]
 
 	return jsonConf, nil
+}
+
+// readUruncJSON reads and decodes the urunc.json of the container's rootfs. A
+// missing file returns ErrNotUnikernel. urunc.json holds its values
+// base64-encoded, and validate() looks at the hypervisor's value, so it is
+// decoded here.
+func readUruncJSON(bundleDir string, spec *specs.Spec) (*UnikernelConfig, error) {
+	rootFSDir := spec.Root.Path
+	if !filepath.IsAbs(rootFSDir) {
+		rootFSDir = filepath.Join(bundleDir, rootFSDir)
+	}
+	jsonConf, err := getConfigFromJSON(rootFSDir)
+	if errors.Is(err, ErrNotUnikernel) {
+		return nil, ErrNotUnikernel
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", uruncJSONFilename, err)
+	}
+
+	// urunc.json exists, so the image asks for a urunc container, and a
+	// bad value fails the create instead of handing the container to runc.
+	err = jsonConf.decode()
+	if err != nil {
+		return nil, fmt.Errorf("failed to decode %s: %w", uruncJSONFilename, err)
+	}
+	return jsonConf, nil
+}
+
+// refuseImageUnikernel returns an error if the image of a generic container
+// boot ships a unikernel of its own in urunc.json: a binary, an initrd or a
+// block image. The kernel and initrd of such a boot come from the host, as
+// with the annotations validateContainerBoot checks. A spec without a root,
+// an image without urunc.json, or one whose urunc.json names none of them,
+// passes.
+func refuseImageUnikernel(bundleDir string, spec *specs.Spec) error {
+	if spec.Root == nil {
+		return nil
+	}
+	jsonConf, err := readUruncJSON(bundleDir, spec)
+	if errors.Is(err, ErrNotUnikernel) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if jsonConf.UnikernelBinary != "" || jsonConf.Initrd != "" || jsonConf.Block != "" {
+		return fmt.Errorf("%s and %s are mutually exclusive with the unikernel the image ships in %s: the kernel comes from the host",
+			annotBootKernel, annotBootInitrd, uruncJSONFilename)
+	}
+	return nil
 }
 
 // getConfigFromSpec retrieves the urunc specific annotations from the spec and populates the Unikernel config.
@@ -272,6 +324,7 @@ func getConfigFromSpec(spec *specs.Spec) *UnikernelConfig {
 	MountRootfs := spec.Annotations[annotMountRootfs]
 	bootKernel := spec.Annotations[annotBootKernel]
 	bootInitrd := spec.Annotations[annotBootInitrd]
+	rootfsMode := spec.Annotations[annotRootfsMode]
 	netDev := spec.Annotations[annotNetDev]
 	blkDev := spec.Annotations[annotBlkDev]
 	hyperlightPorts := spec.Annotations[annotHyperlightPorts]
@@ -313,6 +366,7 @@ func getConfigFromSpec(spec *specs.Spec) *UnikernelConfig {
 		"mountRootfs":      MountRootfs,
 		"bootKernel":       bootKernel,
 		"bootInitrd":       bootInitrd,
+		"rootfsMode":       rootfsMode,
 		"netDev":           netDev,
 		"blkDev":           blkDev,
 		"hyperlightPorts":  hyperlightPorts,
@@ -332,6 +386,7 @@ func getConfigFromSpec(spec *specs.Spec) *UnikernelConfig {
 		MountRootfs:      MountRootfs,
 		BootKernel:       bootKernel,
 		BootInitrd:       bootInitrd,
+		RootfsMode:       rootfsMode,
 		NetDev:           netDev,
 		BlkDev:           blkDev,
 		HyperlightPorts:  hyperlightPorts,
@@ -543,6 +598,9 @@ func (c *UnikernelConfig) Map() map[string]string {
 	if c.BootInitrd != "" {
 		myMap[annotBootInitrd] = c.BootInitrd
 	}
+	if c.RootfsMode != "" {
+		myMap[annotRootfsMode] = c.RootfsMode
+	}
 	if c.NetSocket != "" {
 		myMap[annotNetSocket] = c.NetSocket
 	}
@@ -632,6 +690,11 @@ func (c *UnikernelConfig) validateValues() error {
 	}
 
 	err = c.validateContainerBoot()
+	if err != nil {
+		return err
+	}
+
+	err = c.validateRootfsMode()
 	if err != nil {
 		return err
 	}
@@ -737,6 +800,28 @@ func (c *UnikernelConfig) validateContainerBoot() error {
 	return nil
 }
 
+// validateRootfsMode checks the rootfsMode annotation. The only mode is
+// overlay-block, for a generic container boot on a monitor that attaches a
+// read-only disk with a serial: hvi, cloud-hypervisor or qemu.
+func (c *UnikernelConfig) validateRootfsMode() error {
+	if c.RootfsMode == "" {
+		return nil
+	}
+	if c.RootfsMode != RootfsModeOverlayBlock {
+		return fmt.Errorf("invalid value %q for %s: expected %q", c.RootfsMode, annotRootfsMode, RootfsModeOverlayBlock)
+	}
+	if !c.hasContainerBoot() {
+		return fmt.Errorf("%s needs a generic container boot (%s and %s)", annotRootfsMode, annotBootKernel, annotBootInitrd)
+	}
+	switch hypervisors.VmmType(c.Hypervisor) {
+	case hypervisors.HviVmm, hypervisors.CloudHypervisorVmm, hypervisors.QemuVmm:
+	default:
+		return fmt.Errorf("%s=%s needs %s to be one of %q, %q or %q, got %q", annotRootfsMode, c.RootfsMode,
+			annotHypervisor, hypervisors.HviVmm, hypervisors.CloudHypervisorVmm, hypervisors.QemuVmm, c.Hypervisor)
+	}
+	return nil
+}
+
 // validateNetGateway checks the annotations that put the guest on a
 // user-mode network gateway. They come together: the socket is a clean
 // absolute host path, the address a unicast IPv4 address with its prefix,
@@ -828,8 +913,8 @@ func validateAnnotationHostPath(key string, val string) error {
 // com.urunc.unikernel.* annotations. urunc reads the kernel and the initrd as
 // root and hands them to the guest, and the monitor connects to the socket, so
 // without this check a pod could boot any host file as its initrd or join any
-// host socket. netAddress and netGateway name no host file, and they take
-// effect only next to netSocket.
+// host socket. rootfsMode, netAddress and netGateway name no host file, and
+// they take effect only next to bootKernel and bootInitrd or netSocket.
 //
 // The path is first checked as given against the directories, as given and
 // resolved, and only a path that passes is resolved with its symlinks and

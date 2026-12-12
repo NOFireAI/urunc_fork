@@ -635,3 +635,17 @@ noqueue
 tunsetiff
 cids
 vmlinux
+charfs
+ctim
+fsconfig
+fsfd
+fsmount
+fsopen
+inuse
+lowerdir
+lowerdirs
+pdeathsig
+serviceaccount
+uids
+upperdir
+userxattr

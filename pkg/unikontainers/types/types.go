@@ -88,6 +88,8 @@ type BlockDevParams struct {
 	// IsExplicit marks a Source that is a path inside the container's image
 	// rootfs (an explicit block image)
 	IsExplicit bool
+	// ReadOnly attaches the disk read-only
+	ReadOnly bool
 }
 
 type SharedfsParams struct {
@@ -137,6 +139,17 @@ type UnikernelParams struct {
 	// boots quietly by default and only logs the full kernel messages when this
 	// is set.
 	Verbose bool
+	// InitrdFiles go into the guest's private copy of the boot initrd next
+	// to the urunit configuration, such as the /urunc-* files of an
+	// overlay-block root. Read by a generic container boot only.
+	InitrdFiles []InitrdFile
+}
+
+// InitrdFile is one file appended to the guest initrd, with the absolute
+// path it gets in the guest and its contents.
+type InitrdFile struct {
+	Name string
+	Data string
 }
 
 // ExecArgs holds the data required by Execve to start the VMM
@@ -161,6 +174,9 @@ type ExecArgs struct {
 	SocketPath    string   // The path of the monitor's control socket (empty means no control socket)
 	Net           NetDevParams
 	Sharedfs      SharedfsParams
+	// VirtiofsExports are virtio-fs exports next to the Sharedfs one, each
+	// served by its own vhost-user daemon. Read by the Linux builders.
+	VirtiofsExports []VirtiofsExport
 }
 
 type MonitorCliArgs struct {
@@ -172,6 +188,19 @@ type MonitorBlockArgs struct {
 	ID        string
 	Path      string
 	ExactArgs []string
+	// Serial is the virtio-blk serial the guest finds the disk by. Empty
+	// leaves the monitor's default.
+	Serial string
+	// ReadOnly attaches the disk read-only
+	ReadOnly bool
+}
+
+// VirtiofsExport is a virtio-fs export a vhost-user daemon (virtiofsd)
+// serves on a Linux host. The monitor connects to Socket, a path in the
+// monitor rootfs, and the guest mounts the export by Tag.
+type VirtiofsExport struct {
+	Tag    string
+	Socket string
 }
 
 // ExtraBinConfig struct is used to hold specific configuration for extra binaries

@@ -71,6 +71,7 @@ The `[runtime]` section controls runtime-wide behavior.
 |--------|------|---------|-------------|
 | `libcontainer` | boolean | `false` | Use libcontainer to set up the monitor's execution environment |
 | `vAccel` | boolean | `false` | Enable the support of vAccel through the `com.urunc.unikernel.vAccel` and `com.urunc.unikernel.RPCAddress` annotations |
+| `rootfs_cache` | string | (empty) | The directory of the read-only rootfs images that the `overlay-block` root mode (`com.urunc.unikernel.rootfsMode`) builds, one per image. Empty puts it next to the overlayfs snapshotter's `snapshots` directory, as `urunc-rootfs-cache`. urunc sets its mode to 0700, since every image in it holds a whole container image |
 | `annotation_host_dirs` | list of strings | `["/opt/urunc/share/guest"]` | The host directories under which the host path annotations, `com.urunc.unikernel.bootKernel`, `com.urunc.unikernel.bootInitrd` and `com.urunc.unikernel.netSocket`, may name a file. An empty list refuses them all, and `["/"]` allows any host file |
 
 !!! note
@@ -389,7 +390,26 @@ extra binary is configured as a subsection with its own default values.
 
 - `virtiofsd` - vhost-user virtio-fs device backend written in Rust. For a
   container that does not run as root, virtiofsd runs as the container user,
-  and the volumes keep their host owners in the guest, as with runc.
+  and on a shared-fs root the volumes keep their host owners in the guest, as
+  with runc: the rootfs and the volumes are one share, which a map onto one
+  volume's owner would hand to that owner as a whole. In the `overlay-block`
+  root mode each directory volume has its own virtiofsd, and for a volume of
+  another non-root host user that virtiofsd runs as the volume's owner, with
+  `--translate-uid`/`--translate-gid` mapping the container user onto it.
+  The uid and the gid are mapped separately: a non-root container uid is
+  mapped onto the volume's owner uid when that is neither root nor the same
+  uid, and the gid likewise. The container user then has the owner's rights
+  on the whole volume, where runc gives it the group or other rights: it can
+  write to a `0755` directory of the owner and read a `0700` one, and the files
+  it creates belong to the owner on the host. This is meant for a host
+  directory that its owner mounts into a container running as another uid,
+  such as a project directory in a non-root agent container. A volume owned
+  by `root:root`, or by the container's own uid and gid, gets no map, and the
+  container user has the rights runc gives it. These options need virtiofsd
+  1.13 or newer; with an older one urunc leaves them out with a warning, and
+  the volume keeps its host owner in the guest. In the `overlay-block` mode,
+  bind-mount only volumes whose owner may hand them to the container user.
+- `mke2fs` - builds the ext4 images of the `overlay-block` root mode
 
 #### Extra binaries fields
 
@@ -408,6 +428,10 @@ Specifically for `virtiofsd` the default values are the following:
 
 - `path`: `/usr/libexec/virtiofsd`
 - `options`: `--cache always --sandbox none`
+
+and for `mke2fs`:
+
+- `path`: `/usr/sbin/mke2fs`
 
 !!! note
 

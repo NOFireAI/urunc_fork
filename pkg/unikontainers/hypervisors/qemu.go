@@ -189,7 +189,9 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 	exArgs = append(exArgs, extraMonArgs.OtherArgs...)
 
 	// One vhost-vsock device carries the guest CID for both the exec agent and
-	// vAccel: both derive it from the container id, so the values agree.
+	// vAccel: both get the CID urunc drew for the container, so the values
+	// agree. Through it the guest also reaches every AF_VSOCK listener of the
+	// host (see the bootKernel annotation in docs/package/index.md).
 	vsockCID := args.AgentVsockCID
 	if args.VAccelType == "vsock" {
 		vsockCID = args.VSockDevID

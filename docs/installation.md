@@ -684,7 +684,7 @@ and change or append the following lines:
 ///
 
 `pod_annotations` lets every pod set the urunc annotations, including the
-host paths `bootKernel` and `bootInitrd`. urunc accepts those only
+host paths `bootKernel`, `bootInitrd` and `netSocket`. urunc accepts those only
 under the directories of `[runtime] annotation_host_dirs` in its own
 configuration (see [Configuration](configuration.md#runtime)).
 

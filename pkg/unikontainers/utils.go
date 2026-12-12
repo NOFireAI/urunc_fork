@@ -72,6 +72,13 @@ type monitorResources struct {
 	// StagedMounts holds the destination and the propagation options of
 	// each staged mount, in order.
 	StagedMounts []StagedMount `json:"stagedMounts,omitempty"`
+	// GatewayNet is the network of a guest on a user-mode network gateway,
+	// nil for any other. Its socket is one of HostFiles.
+	GatewayNet *types.NetDevParams `json:"gatewayNet,omitempty"`
+	// HostFiles are the host files the monitor gets at a path a less
+	// trusted user may control, which are mounted through no symlink, and
+	// so not with Mounts (see mountHostFile).
+	HostFiles []hostFileMount `json:"hostFiles,omitempty"`
 }
 
 // saveMonitorResources stores the monitorResources passed as an argument in a JSON

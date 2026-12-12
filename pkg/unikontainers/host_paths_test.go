@@ -15,6 +15,7 @@
 package unikontainers
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -69,6 +70,9 @@ func TestCheckHostPathsAllowed(t *testing.T) {
 	// An allowed directory may itself be a symlink to where the files are.
 	linkedDir := filepath.Join(filepath.Dir(l.allowed), "guest-link")
 	require.NoError(t, os.Symlink(l.allowed, linkedDir))
+	// A symlink under the allowed directory may point within it.
+	innerLink := filepath.Join(l.allowed, "current")
+	require.NoError(t, os.Symlink(l.allowed, innerLink))
 
 	cases := []struct {
 		name   string
@@ -80,9 +84,11 @@ func TestCheckHostPathsAllowed(t *testing.T) {
 			[]string{l.allowed}, ""},
 		{"files under a symlinked allowed directory", UnikernelConfig{BootKernel: l.kernel, BootInitrd: l.initrd},
 			[]string{linkedDir}, ""},
-		{"files named through a symlinked directory", UnikernelConfig{
-			BootKernel: filepath.Join(linkedDir, "bzImage"), BootInitrd: filepath.Join(linkedDir, "container-initrd")},
+		{"files named through a symlink within the directory", UnikernelConfig{
+			BootKernel: filepath.Join(innerLink, "bzImage"), BootInitrd: filepath.Join(innerLink, "container-initrd")},
 			[]string{l.allowed}, ""},
+		{"files named by the resolved path of a symlinked directory", UnikernelConfig{BootKernel: l.kernel, BootInitrd: l.initrd},
+			[]string{linkedDir}, ""},
 		{"any file when / is allowed", UnikernelConfig{BootKernel: l.kernel, BootInitrd: l.secret},
 			[]string{"/"}, ""},
 		{"a second listed directory", UnikernelConfig{BootKernel: l.kernel, BootInitrd: l.secret},
@@ -104,6 +110,13 @@ func TestCheckHostPathsAllowed(t *testing.T) {
 			[]string{filepath.Join(l.outside, "missing")}, annotBootKernel},
 		{"a file that does not exist", UnikernelConfig{BootKernel: filepath.Join(l.allowed, "missing"), BootInitrd: l.initrd},
 			[]string{l.allowed}, annotBootKernel},
+		{"a socket outside every directory", UnikernelConfig{NetSocket: l.secret},
+			[]string{l.allowed}, annotNetSocket},
+		// The path is checked as given before it is resolved, so a symlink
+		// outside the directories does not lead into them.
+		{"files named through a symlink outside the directory", UnikernelConfig{
+			BootKernel: filepath.Join(linkedDir, "bzImage"), BootInitrd: filepath.Join(linkedDir, "container-initrd")},
+			[]string{l.allowed}, annotBootKernel},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,6 +130,83 @@ func TestCheckHostPathsAllowed(t *testing.T) {
 			assert.ErrorContains(t, err, tc.want)
 		})
 	}
+}
+
+// The boot files named through a symlinked directory are replaced with the
+// paths that were checked, which hold no symlink, so the mounts at start
+// reach the same files (see mountHostFile).
+func TestCheckHostPathsAllowedKeepsResolvedBootFiles(t *testing.T) {
+	t.Parallel()
+	l := newHostPathsLayout(t)
+	linkedDir := filepath.Join(l.allowed, "current")
+	require.NoError(t, os.Symlink(l.allowed, linkedDir))
+
+	config := UnikernelConfig{
+		BootKernel: filepath.Join(linkedDir, "bzImage"),
+		BootInitrd: filepath.Join(linkedDir, "container-initrd"),
+	}
+	require.NoError(t, config.checkHostPathsAllowed([]string{l.allowed}))
+	assert.Equal(t, l.kernel, config.BootKernel)
+	assert.Equal(t, l.initrd, config.BootInitrd)
+}
+
+// Every refusal has one text, whether the path exists, resolves or points out
+// of the directories, so a pod author learns nothing of the host from it: no
+// error of the lookup, no resolved path and no allowed directory.
+func TestCheckHostPathsAllowedRefusesAlike(t *testing.T) {
+	t.Parallel()
+	l := newHostPathsLayout(t)
+	dangling := filepath.Join(l.allowed, "dangling")
+	require.NoError(t, os.Symlink(filepath.Join(l.outside, "missing"), dangling))
+
+	const want = annotBootInitrd + " is not a file under a directory of [runtime] annotation_host_dirs of the urunc configuration"
+	for name, initrd := range map[string]string{
+		"an existing file outside":    l.secret,
+		"a missing file outside":      filepath.Join(l.outside, "missing"),
+		"a missing directory outside": "/root/.ssh/id_rsa",
+		"a symlink escaping out":      l.escape,
+		"a dangling symlink":          dangling,
+		"a missing file in the dir":   filepath.Join(l.allowed, "missing"),
+		"a file under a sibling dir":  l.allowed + "-evil/initrd",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			config := UnikernelConfig{BootKernel: l.kernel, BootInitrd: initrd}
+			err := config.checkHostPathsAllowed([]string{l.allowed})
+			require.Error(t, err)
+			assert.Equal(t, want, err.Error())
+			for _, leak := range []string{l.secret, l.outside, l.allowed, "no such file", "lstat"} {
+				assert.NotContains(t, err.Error(), leak)
+			}
+		})
+	}
+}
+
+// A socket under an allowed directory is accepted as netSocket.
+func TestCheckHostPathsAllowedSocket(t *testing.T) {
+	t.Parallel()
+	// A unix socket path is limited to 108 bytes, which a t.TempDir can pass.
+	dir, err := os.MkdirTemp("", "urunc-gw")
+	require.NoError(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir, err = filepath.EvalSymlinks(dir)
+	require.NoError(t, err)
+	sock := filepath.Join(dir, "gw.sock")
+	ln, err := net.Listen("unix", sock)
+	require.NoError(t, err)
+	t.Cleanup(func() { ln.Close() })
+
+	config := UnikernelConfig{NetSocket: sock}
+	assert.NoError(t, config.checkHostPathsAllowed([]string{dir}))
+	assert.ErrorContains(t, config.checkHostPathsAllowed([]string{DefaultAnnotationHostDir}), annotNetSocket)
+
+	// A path through a symlinked directory is replaced with the one that
+	// was checked, which holds no symlink.
+	link := filepath.Join(dir, "link")
+	require.NoError(t, os.Symlink(dir, link))
+	config = UnikernelConfig{NetSocket: filepath.Join(link, "gw.sock")}
+	require.NoError(t, config.checkHostPathsAllowed([]string{dir}))
+	assert.Equal(t, sock, config.NetSocket)
 }
 
 // The paths reach New from the spec's annotations, as a pod's do in
@@ -170,6 +260,8 @@ func TestNewRefusesHostPathsOutsideAllowedDirs(t *testing.T) {
 		_, err := New(writeBundle(t, bootAnnots(l.kernel, l.initrd)), "test-container", t.TempDir(), defaultUruncConfig())
 		require.Error(t, err)
 		assert.ErrorContains(t, err, annotBootKernel)
-		assert.ErrorContains(t, err, DefaultAnnotationHostDir)
+		assert.ErrorContains(t, err, "annotation_host_dirs")
+		assert.NotContains(t, err.Error(), DefaultAnnotationHostDir)
+		assert.NotContains(t, err.Error(), l.kernel)
 	})
 }

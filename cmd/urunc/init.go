@@ -41,4 +41,13 @@ func init() {
 		}
 		os.Exit(0)
 	}
+	// The mount-host-files hook runs after the place-mounts hook.
+	if len(os.Args) > 2 && os.Args[1] == unikontainers.MountHostFilesArgv {
+		err := unikontainers.MountHostFilesHook(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 }

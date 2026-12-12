@@ -72,6 +72,19 @@ func TestContainerBootAnnotations(t *testing.T) {
 		require.NoError(t, config.validateValues())
 	})
 
+	for _, mon := range []hypervisors.VmmType{hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm, hypervisors.HviVmm} {
+		t.Run("monitor "+string(mon)+" is accepted", func(t *testing.T) {
+			t.Parallel()
+			config := getConfigFromSpec(containerBootSpec(map[string]string{
+				annotType:        unikernels.LinuxUnikernel,
+				annotHypervisor:  string(mon),
+				annotMountRootfs: "true",
+			}))
+			require.NoError(t, config.validate())
+			require.NoError(t, config.validateValues())
+		})
+	}
+
 	rejected := []struct {
 		name  string
 		extra map[string]string
@@ -246,12 +259,39 @@ func TestAgentHostDevices(t *testing.T) {
 	assert.Contains(t, err.Error(), vhostVsockDevice)
 
 	looked = nil
-	for _, vmm := range []hypervisors.VmmType{hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm} {
+	for _, vmm := range []hypervisors.VmmType{hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm, hypervisors.HviVmm} {
 		devs, err = agentHostDevices(vmm, missing)
 		require.NoError(t, err, "%s", vmm)
 		assert.Empty(t, devs, "%s", vmm)
 	}
 	assert.Empty(t, looked, "only qemu looks up %s", vhostVsockDevice)
+}
+
+func TestAgentTransportInfo(t *testing.T) {
+	t.Parallel()
+	bundle := t.TempDir()
+	monRootfs := filepath.Join(bundle, monitorRootfsDirName)
+	transport := func(annot map[string]string) AgentTransport {
+		u := &Unikontainer{State: &specs.State{ID: "ctr", Bundle: bundle, Annotations: annot}}
+		return u.AgentTransportInfo()
+	}
+
+	qemu := transport(map[string]string{annotHypervisor: string(hypervisors.QemuVmm)})
+	assert.NotZero(t, qemu.CID)
+	assert.Empty(t, qemu.VsockUDS)
+
+	for _, vmm := range []hypervisors.VmmType{hypervisors.FirecrackerVmm, hypervisors.CloudHypervisorVmm} {
+		got := transport(map[string]string{annotHypervisor: string(vmm)})
+		assert.Equal(t, AgentTransport{CID: got.CID, Root: monRootfs, VsockUDS: constants.AgentVsockUDSPath}, got, "%s", vmm)
+
+		// vAccel over vsock takes the single vsock device, and the agent is
+		// reached through its socket.
+		got = transport(map[string]string{annotHypervisor: string(vmm), annotVAccel: "vsock"})
+		assert.Equal(t, AgentTransport{CID: got.CID, Root: monRootfs, VsockUDS: "/vaccel/vaccel.sock"}, got, "%s", vmm)
+	}
+
+	hvi := transport(map[string]string{annotHypervisor: string(hypervisors.HviVmm)})
+	assert.Equal(t, AgentTransport{CID: hvi.CID, Root: monRootfs, VsockUDS: constants.AgentVsockUDSPath, Relay: true}, hvi)
 }
 
 // /run/urunc is made, and given to the container user, only for a monitor
@@ -271,6 +311,7 @@ func TestNeedsMonitorSockDir(t *testing.T) {
 	}{
 		{"a container boot on firecracker", hypervisors.FirecrackerVmm, boot, false, true},
 		{"a container boot on cloud-hypervisor", hypervisors.CloudHypervisorVmm, boot, false, true},
+		{"a container boot on hvi", hypervisors.HviVmm, boot, false, true},
 		{"a container boot on qemu", hypervisors.QemuVmm, boot, false, false},
 		{"a unikernel on qemu", hypervisors.QemuVmm, types.ExecArgs{}, true, false},
 		{"a unikernel on firecracker", hypervisors.FirecrackerVmm, types.ExecArgs{}, false, false},

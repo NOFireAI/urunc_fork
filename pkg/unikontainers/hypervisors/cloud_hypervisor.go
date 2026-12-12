@@ -239,7 +239,8 @@ func (ch *CloudHypervisor) BuildExecCmd(args types.ExecArgs, ukernel types.Unike
 
 	// Cloud Hypervisor allows a single vsock device, a host unix socket that
 	// multiplexes guest ports. vAccel (guest-initiated) and the exec agent
-	// (host-initiated) share it; both derive the same guest CID from the id.
+	// (host-initiated) share it; both get the guest CID urunc drew for the
+	// container.
 	switch {
 	case args.VAccelType == "vsock":
 		vsockArg := fmt.Sprintf("cid=%d,socket=%s/vaccel.sock", args.VSockDevID, args.VSockDevPath)

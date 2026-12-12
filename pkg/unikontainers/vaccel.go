@@ -15,12 +15,16 @@
 package unikontainers
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
@@ -64,13 +68,19 @@ const (
 	maxGuestCID = math.MaxUint32 - 1
 )
 
+// stateGuestCID is the state annotation with the guest CID that urunc drew for
+// the container at create (see allocGuestCID). saveContainerState never copies
+// a spec annotation with annotUruncPrefix into the state, so a container
+// cannot choose its CID.
+const stateGuestCID = annotUruncPrefix + "guestCID"
+
+// maxGuestCIDDraws bounds how many CIDs allocGuestCID draws before it gives up.
+const maxGuestCIDDraws = 16
+
 // idToGuestCID derives a deterministic guest CID for vsock communication from
-// a container or VM ID, so that every consumer (the monitor, urunc exec,
-// vAccel) computes the same value without sharing state. The ID is hashed with
-// FNV-1a and mapped onto the whole valid CID range: with 2^32-4 possible
-// values the chance that two concurrently running containers collide is
-// negligible, whereas a small range (this used to be 3..99, with a character
-// sum) collided for a handful of containers.
+// a container or VM ID. It is the CID of a container whose state has no
+// stateGuestCID, one created by a urunc that did not draw it. The ID is hashed
+// with FNV-1a and mapped onto the whole valid CID range.
 func idToGuestCID(id string) int {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(id))
@@ -79,6 +89,63 @@ func idToGuestCID(id string) int {
 	val := uint64(h.Sum32())%valRange + minGuestCID
 
 	return int(val) //nolint:gosec // val fits in 32 bits by construction
+}
+
+// guestCIDOf returns the guest CID of the container with state st: the one
+// urunc drew at create, or, for a container without one, idToGuestCID of its
+// ID.
+func guestCIDOf(st *specs.State) int {
+	if v, ok := st.Annotations[stateGuestCID]; ok {
+		cid, err := strconv.ParseUint(v, 10, 32)
+		if err == nil && cid >= minGuestCID && cid <= maxGuestCID {
+			return int(cid)
+		}
+	}
+	return idToGuestCID(st.ID)
+}
+
+// randomGuestCID draws a guest CID from the whole valid range.
+func randomGuestCID() (int, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
+	}
+	const valRange = uint64(maxGuestCID - minGuestCID + 1)
+	return int(uint64(binary.BigEndian.Uint32(b[:]))%valRange + minGuestCID), nil //nolint:gosec // fits in 32 bits
+}
+
+// allocGuestCID draws the guest CID of container id with draw, skipping the
+// CIDs of the other urunc containers under rootDir. A CID derived from the
+// container ID could be computed by anyone who knows the ID, and on qemu the
+// CID is where any host process that may open an AF_VSOCK socket reaches the
+// unauthenticated exec agent. A random one has to be found instead: it shows
+// in qemu's command line, but it cannot be computed from the pod's status.
+func allocGuestCID(rootDir, id string, draw func() (int, error)) (int, error) {
+	used := map[int]bool{}
+	entries, err := os.ReadDir(rootDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("could not list the containers in %s: %w", rootDir, err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == id {
+			continue
+		}
+		st, err := loadUnikontainerState(filepath.Join(rootDir, e.Name(), stateFilename))
+		if err != nil || st.Annotations[annotType] == "" {
+			continue
+		}
+		used[guestCIDOf(st)] = true
+	}
+	for range maxGuestCIDDraws {
+		cid, err := draw()
+		if err != nil {
+			return 0, fmt.Errorf("could not draw a guest CID: %w", err)
+		}
+		if !used[cid] {
+			return cid, nil
+		}
+	}
+	return 0, fmt.Errorf("could not draw a guest CID that no other container uses in %d tries", maxGuestCIDDraws)
 }
 
 // isValidVSockAddress validates a vsock address string and ensures

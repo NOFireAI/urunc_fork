@@ -109,6 +109,62 @@ Apart from the above, `urunc` accepts the following optional annotations:
   initrd are mounted read-only inside the monitor's rootfs; the guest boots a
   private copy of the initrd with only the `urunit` configuration appended.
 
+  On qemu, `urunc exec` and a graceful stop reach the agent over AF_VSOCK, at
+  the guest's CID and port 1024, and the agent does not authenticate its peer.
+  Any host process that can create an AF_VSOCK socket and finds the CID can
+  run a command in the guest as any user. `urunc` draws the CID at random when
+  it creates the container, so it cannot be computed from the container ID,
+  but it shows in qemu's command line to anyone who can read the host's
+  `/proc`, and the range of CIDs can be scanned. containerd's default seccomp
+  profile does not let a container create an AF_VSOCK socket; a container
+  with an `Unconfined` profile can. firecracker, cloud-hypervisor and hvi
+  serve the agent over a unix socket in the monitor's rootfs instead, which
+  host processes reach only through the file system. On a host shared with
+  untrusted processes, boot containers on one of those until the agent
+  protocol carries a secret per container.
+
+  The other direction is open too. On qemu every container boot gets a
+  `vhost-vsock-pci` device, which the exec agent needs, so the guest can
+  connect to the host, CID 2, on any port, and reaches every host AF_VSOCK
+  listener bound to `VMADDR_CID_ANY` or to CID 2: for example an sshd that
+  systemd-ssh-generator starts on vsock port 22 when the node is itself a VM,
+  or a vAccel agent. `urunc` filters none of these connections. firecracker,
+  cloud-hypervisor and hvi give the guest no host AF_VSOCK: they expose vsock
+  only as a unix socket in the monitor's rootfs (firecracker and
+  cloud-hypervisor send a connection the guest opens to port P to
+  `<socket>_P` there, where nothing listens). On qemu, run no AF_VSOCK
+  listener on the host that a guest must not reach, or boot containers on one
+  of the other monitors.
+
+  Without `--process`, `urunc exec` starts from the container's process, as
+  runc does: its user, environment and working directory. `--user` replaces
+  the uid, and the gid when it names one, `--env` adds to the environment,
+  and `--cwd` replaces the working directory. The process gets a tty only
+  with `--tty`.
+
+- `com.urunc.unikernel.netSocket`, `com.urunc.unikernel.netAddress` and
+  `com.urunc.unikernel.netGateway`: Put the guest on a user-mode network
+  gateway, such as `hull network-gateway`, instead of the network of the
+  container's network namespace. Only hvi supports them, and they come
+  together. `netSocket` is the absolute host path of the gateway's QEMU
+  stream socket, in the same character set as every other path annotation,
+  under a directory of `[runtime] annotation_host_dirs`, as the boot files.
+  `netAddress` is the guest's unicast IPv4 address with its prefix, such as
+  `10.87.0.10/24`, and `netGateway` another address on that prefix, which
+  the guest routes through. Neither may be the network or broadcast address
+  of the prefix, and a `/32` leaves no room for the gateway. urunc creates
+  no tap and redirects no interface of the container's network namespace:
+  hvi joins the gateway with `--net-gateway`, the guest takes its `ip=`
+  from the two addresses, and its MAC is derived from the container ID. The
+  socket is bind-mounted read-only into the monitor's rootfs, and urunc
+  refuses a path that is not a socket, a symlink included, when the
+  container is created and again when it mounts it. hvi connects as the
+  container's user, which needs write permission on the socket: urunc warns
+  when it has none. hvi does not fail on a gateway it cannot reach, but
+  boots the guest on a stub network with no way out, which is what a socket
+  left by a gateway that has stopped leads to. Like the boot annotations,
+  these are accepted only at runtime, never from `urunc.json`, and the shim
+  never copies them from an image's annotations or labels.
 - `com.urunc.unikernel.solo5NetDev`: The name of the network device that a
   MirageOS unikernel declares for Solo5. The default is `service`.
 - `com.urunc.unikernel.solo5BlkDev`: The name of the block device that a

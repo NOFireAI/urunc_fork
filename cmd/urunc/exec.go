@@ -34,6 +34,7 @@ import (
 	"syscall"
 	"time"
 
+	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
@@ -113,7 +114,7 @@ func execAction(cmd *cli.Command) error {
 	// containerd's detached exec itself. A detached child would run runc in
 	// its place, and runc never reports to the waiting parent.
 	if cmd.Bool("detach") && os.Getenv(execChildEnv) == "" {
-		if _, err := getUnikontainer(cmd); err != nil {
+		if _, err := execTarget(cmd); err != nil {
 			return err
 		}
 		return daemonizeExecProxy(cmd)
@@ -144,7 +145,7 @@ func (e guestExitError) Error() string {
 // runExecSession opens the guest session described by the command and pumps
 // it until the guest process exits, then returns its code as a guestExitError.
 func runExecSession(cmd *cli.Command, ready *execReady) error {
-	unikontainer, err := getUnikontainer(cmd)
+	unikontainer, err := execTarget(cmd)
 	if err != nil {
 		return err
 	}
@@ -182,20 +183,35 @@ func runExecSession(cmd *cli.Command, ready *execReady) error {
 	return runStreamSession(conn, req, ready)
 }
 
+// execTarget returns the container of the exec command. Only the guest of a
+// generic container boot runs the exec agent, so any other container is
+// refused here, before a dial that would wait for an agent that is not there.
+func execTarget(cmd *cli.Command) (*unikontainers.Unikontainer, error) {
+	unikontainer, err := getUnikontainer(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if !unikontainer.HasExecAgent() {
+		return nil, fmt.Errorf("container %s has no exec agent: urunc exec works only for a container booted with the bootKernel and bootInitrd annotations", unikontainer.State.ID)
+	}
+	return unikontainer, nil
+}
+
 // dialAgentTransport connects to the in-guest exec agent the way transport
 // says, retrying for up to timeout.
 func dialAgentTransport(transport unikontainers.AgentTransport, timeout time.Duration) (io.ReadWriteCloser, error) {
+	sock := filepath.Join(transport.Root, transport.VsockUDS)
 	if transport.Relay {
-		conn, err := dialAgentRelay(transport.VsockUDS, timeout)
+		conn, err := dialAgentRelay(transport.Root, transport.VsockUDS, timeout)
 		if err != nil {
-			return nil, fmt.Errorf("could not reach the in-guest exec agent over the relay socket %s: %w", transport.VsockUDS, err)
+			return nil, fmt.Errorf("could not reach the in-guest exec agent over the relay socket %s: %w", sock, err)
 		}
 		return conn, nil
 	}
 	if transport.VsockUDS != "" {
-		conn, err := dialAgentHybridVsock(transport.VsockUDS, agentproto.DefaultVsockPort, timeout)
+		conn, err := dialAgentHybridVsock(transport.Root, transport.VsockUDS, agentproto.DefaultVsockPort, timeout)
 		if err != nil {
-			return nil, fmt.Errorf("could not reach the in-guest exec agent over hybrid vsock %s (port %d): %w", transport.VsockUDS, agentproto.DefaultVsockPort, err)
+			return nil, fmt.Errorf("could not reach the in-guest exec agent over hybrid vsock %s (port %d): %w", sock, agentproto.DefaultVsockPort, err)
 		}
 		return conn, nil
 	}
@@ -598,16 +614,14 @@ func dialAgent(cid, port uint32, timeout time.Duration) (io.ReadWriteCloser, err
 // the guest is accepting, after which the stream carries the session exactly as
 // an AF_VSOCK connection would.
 //
-// The socket lives deep under the monitor rootfs, past the AF_UNIX sun_path
-// limit, so it is dialed from its own directory by basename. The container may
-// still be starting, so this retries until the socket exists, the monitor
-// answers OK (the guest agent is listening) or the timeout elapses.
-func dialAgentHybridVsock(udsPath string, guestPort uint32, timeout time.Duration) (io.ReadWriteCloser, error) {
-	dir := filepath.Dir(udsPath)
-	base := filepath.Base(udsPath)
+// The socket is udsPath inside the monitor rootfs root (see dialUnixIn). The
+// container may still be starting, so this retries until the socket exists,
+// the monitor answers OK (the guest agent is listening) or the timeout
+// elapses.
+func dialAgentHybridVsock(root, udsPath string, guestPort uint32, timeout time.Duration) (io.ReadWriteCloser, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		conn, err := dialUnixFrom(dir, base)
+		conn, err := dialUnixIn(root, udsPath)
 		if err == nil {
 			if err = hybridVsockConnect(conn, guestPort); err == nil {
 				return conn, nil
@@ -635,13 +649,12 @@ const relayProbeStream = 0
 // payload on a probe stream. The agent answers it with an Error frame and
 // starts nothing. That frame proves the agent accepted the connection, and the
 // session then continues on the same connection. On EOF, or no answer within
-// a few seconds, it dials again until the timeout elapses.
-func dialAgentRelay(udsPath string, timeout time.Duration) (io.ReadWriteCloser, error) {
-	dir := filepath.Dir(udsPath)
-	base := filepath.Base(udsPath)
+// a few seconds, it dials again until the timeout elapses. The socket is
+// udsPath inside the monitor rootfs root (see dialUnixIn).
+func dialAgentRelay(root, udsPath string, timeout time.Duration) (io.ReadWriteCloser, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		conn, err := dialUnixFrom(dir, base)
+		conn, err := dialUnixIn(root, udsPath)
 		if err == nil {
 			if err = relayProbe(conn); err == nil {
 				return conn, nil
@@ -673,19 +686,27 @@ func relayProbe(conn net.Conn) error {
 	return nil
 }
 
-// dialUnixFrom dials a unix socket by basename from its directory, so the path
-// on the wire stays within the AF_UNIX limit. The chdir is restored before it
-// returns.
-func dialUnixFrom(dir, base string) (net.Conn, error) {
-	prev, err := os.Getwd()
+// dialUnixIn dials the unix socket at path inside root, the monitor rootfs.
+// The agent socket's directory belongs to the container's user, who could
+// swap a symlink in at the socket's name, and urunc runs as root. So the
+// socket is opened inside root, where a symlink cannot lead out of it, checked
+// to be a socket and dialed through /proc/self/fd. That short path also keeps
+// the address within the AF_UNIX sun_path limit, which the host path of a
+// socket deep under the monitor rootfs exceeds.
+func dialUnixIn(root, path string) (net.Conn, error) {
+	sock, err := pathrs.OpenInRoot(root, path)
 	if err != nil {
-		prev = "/"
+		return nil, err
 	}
-	if err = os.Chdir(dir); err != nil {
-		return nil, fmt.Errorf("could not chdir to agent socket dir %s: %w", dir, err)
+	defer sock.Close()
+	var st unix.Stat_t
+	if err = unix.Fstat(int(sock.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "fstat", Path: filepath.Join(root, path), Err: err}
 	}
-	defer func() { _ = os.Chdir(prev) }()
-	return net.Dial("unix", base)
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return nil, fmt.Errorf("%s is not a socket", filepath.Join(root, path))
+	}
+	return net.Dial("unix", fmt.Sprintf("/proc/self/fd/%d", sock.Fd()))
 }
 
 // hybridVsockConnect performs the host-initiated hybrid-vsock handshake (used by

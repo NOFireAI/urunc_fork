@@ -201,7 +201,7 @@ func (fc *Firecracker) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel
 
 	// Firecracker allows a single vsock device, multiplexed by port over a host
 	// unix socket. vAccel (guest-initiated RPC) and the exec agent (host-initiated
-	// sessions) share it: both derive the same guest CID from the container id.
+	// sessions) share it: both get the guest CID urunc drew for the container.
 	var FCVSockDev FirecrackerVSockDev
 	switch {
 	case args.VAccelType == "vsock":

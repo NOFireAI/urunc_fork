@@ -633,3 +633,5 @@ clsact
 ifreq
 noqueue
 tunsetiff
+cids
+vmlinux

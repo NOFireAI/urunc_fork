@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/urunc-dev/urunc/internal/constants"
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 )
 
@@ -382,6 +383,67 @@ func TestBuildContainerConfigPlaceMountsHook(t *testing.T) {
 
 			wantArgs := []string{"urunc", PlaceMountsArgv, rootfsParams.MonRootfs, "rshared", "/data", "", "/data/sub"}
 			assert.Equal(t, wantArgs, placeHook.Args)
+		})
+	}
+}
+
+// The host files (the boot files and the gateway's socket) are mounted by
+// the mount-host-files hook, after the place-mounts hook and before the hooks
+// of the spec, and are no mounts of libcontainer's spec.
+func TestBuildContainerConfigMountHostFilesHook(t *testing.T) {
+	t.Parallel()
+
+	specHooks := []specs.Hook{{Path: "/usr/bin/hook-a"}}
+	staged := []StagedMount{{Destination: "/data"}}
+	files := []hostFileMount{
+		{Source: "/opt/urunc/boot/bzImage", Destination: constants.ContainerBootKernelPath},
+		{Source: "/opt/urunc/boot/initrd", Destination: constants.ContainerBootInitrdPath},
+		{Source: "/run/gw/alice/gw.sock", Destination: constants.NetGatewaySocketPath, Socket: true},
+	}
+	tests := []struct {
+		name   string
+		staged []StagedMount
+		want   []string
+	}{
+		{"host files only", nil, []string{MountHostFilesArgv, "/usr/bin/hook-a"}},
+		{"host files and staged mounts", staged, []string{PlaceMountsArgv, MountHostFilesArgv, "/usr/bin/hook-a"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			spec := testSpec()
+			spec.Hooks = &specs.Hooks{CreateContainer: specHooks}
+			u, rootfsParams := newTestUnikontainer(t, spec, monitorResources{StagedMounts: tc.staged, HostFiles: files})
+
+			config, err := u.BuildContainerConfig(false)
+			require.NoError(t, err)
+
+			var got []string
+			var filesHook configs.CommandHook
+			for _, h := range config.Hooks[configs.CreateContainer] {
+				ch, ok := h.(configs.CommandHook)
+				require.True(t, ok)
+				if ch.Path != "/proc/self/exe" {
+					got = append(got, ch.Path)
+					continue
+				}
+				got = append(got, ch.Args[1])
+				if ch.Args[1] == MountHostFilesArgv {
+					filesHook = ch
+				}
+			}
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, []string{"urunc", MountHostFilesArgv, rootfsParams.MonRootfs,
+				"file", "/opt/urunc/boot/bzImage", constants.ContainerBootKernelPath,
+				"file", "/opt/urunc/boot/initrd", constants.ContainerBootInitrdPath,
+				"socket", "/run/gw/alice/gw.sock", constants.NetGatewaySocketPath,
+			}, filesHook.Args)
+			for _, m := range config.Mounts {
+				for _, f := range files {
+					assert.NotEqual(t, f.Source, m.Source, "libcontainer would follow symlinks in the path of %s", f.Destination)
+				}
+			}
 		})
 	}
 }

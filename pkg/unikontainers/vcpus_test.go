@@ -92,6 +92,8 @@ func TestMonitorVCPUsMonitorMax(t *testing.T) {
 		{hypervisors.CloudHypervisorVmm, "arm64", 255},
 		{hypervisors.QemuVmm, "amd64", 255},
 		{hypervisors.QemuVmm, "arm64", 512},
+		{hypervisors.HviVmm, "amd64", 254},
+		{hypervisors.HviVmm, "arm64", 507},
 		{hypervisors.SptVmm, "amd64", 0},
 	} {
 		assert.Equal(t, tc.want, maxGuestVCPUs(tc.vmm, tc.goarch), "%s on %s", tc.vmm, tc.goarch)

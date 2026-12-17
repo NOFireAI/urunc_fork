@@ -25,4 +25,4 @@
 # in pkg/unikontainers/unikernels fails when the two name different commits, so
 # move both together.
 URUNIT_REPO=https://github.com/NOFireAI/urunit.git
-URUNIT_REF=92c171c0703ded2607c3c37945d4a1e5eb958efd
+URUNIT_REF=0daa33b9a49c831b5691240cef6dcfe23d2630d0

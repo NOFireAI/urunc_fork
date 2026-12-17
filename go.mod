@@ -6,7 +6,7 @@ toolchain go1.27.3
 
 require (
 	github.com/BurntSushi/toml v1.6.0
-	github.com/NOFireAI/urunit/go v0.0.0-20261213000336-92c171c0703d
+	github.com/NOFireAI/urunit/go v0.0.0-20261218080529-0daa33b9a49c
 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2
 	github.com/cavaliergopher/cpio v1.0.1
 	github.com/containerd/containerd/api v1.12.0

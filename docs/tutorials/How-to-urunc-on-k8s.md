@@ -281,6 +281,13 @@ During installation, the following steps take place:
       install, all of them by default.
     * Copies QEMU data files to `/opt/urunc/share` and `virtiofsd` to
       `/opt/urunc/libexec`, if QEMU is one of them.
+    * Copies the Linux kernel (`bzImage` on x86_64, `Image` on aarch64) and
+      the initrd (`container-initrd`) that boot an unmodified container image
+      to `/opt/urunc/share/guest`, the directory under which a pod may name
+      them with the `com.urunc.unikernel.bootKernel` and
+      `com.urunc.unikernel.bootInitrd` annotations. The image build makes the
+      initrd with `packaging/container-initrd/build-container-initrd.sh`, from
+      the `urunit` commit that `urunit.pin` names.
     * Installs a configuration file at `/etc/urunc/config.toml`.
     * Registers `urunc` as a `containerd` runtime: with containerd 2.x through a
       drop-in file, and with containerd 1.x or k0s by adding the runtime to the
@@ -293,7 +300,9 @@ During installation, the following steps take place:
       `config.toml.tmpl`). A missing one is created as a copy of the rendered
       configuration, named `config-v3.toml.tmpl` with containerd 2.x.
       Do not edit the `urunc-deploy.toml` drop-in file: `urunc-deploy` rewrites
-      it on every install and deletes it on uninstall.
+      it on every install and deletes it on uninstall. The runtime forwards
+      the `com.urunc.unikernel.*` annotations of both containers and pods, so
+      a pod can set them in its metadata.
     * Restarts `containerd`, if necessary.
     * Labels the Node with label `urunc.io/urunc-runtime=true`.
 - Finally, `urunc` is added as a runtime class in Kubernetes.

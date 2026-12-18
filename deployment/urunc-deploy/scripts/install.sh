@@ -46,6 +46,9 @@ urunc_install_dir="/opt/urunc"
 urunc_bin_dir="${urunc_install_dir}/bin"
 urunc_share_dir="${urunc_install_dir}/share"
 urunc_libexec_dir="${urunc_install_dir}/libexec"
+# The kernel and the initrd that boot an unmodified container image. It is
+# the default of [runtime] annotation_host_dirs in the urunc configuration.
+urunc_guest_dir="${urunc_share_dir}/guest"
 urunc_config_dir="/etc/urunc"
 urunc_config_file="${urunc_config_dir}/config.toml"
 # Directories created by install outside of the urunc directories, so that
@@ -62,7 +65,7 @@ container_runtime_version_file="${urunc_install_dir}/container-runtime-version"
 # Configurable keys discovered from config.toml
 urunc_config_keys=""
 
-HYPERVISORS="${HYPERVISORS:-"firecracker cloud-hypervisor qemu solo5-hvt solo5-spt hluk"}"
+HYPERVISORS="${HYPERVISORS:-"firecracker cloud-hypervisor qemu solo5-hvt solo5-spt hluk hvi"}"
 IFS=' ' read -a hypervisors <<< "$HYPERVISORS"
 
 function host_systemctl() {
@@ -124,11 +127,21 @@ function install_artifacts() {
             echo "Installing hluk"
             install_artifact /urunc-artifacts/hypervisors/hluk /host${urunc_bin_dir}/hluk
             ;;
+        hvi)
+            echo "Installing hvi"
+            install_artifact /urunc-artifacts/hypervisors/hvi /host${urunc_bin_dir}/hvi
+            ;;
         *)
             echo "Unsupported hypervisor: $hypervisor"
             ;;
         esac
     done
+
+    # The boot files a pod names with the bootKernel and bootInitrd
+    # annotations. They are data, so they are not made executable.
+    echo "Installing the guest kernel and initrd"
+    mkdir -p /host${urunc_guest_dir}
+    cp /urunc-artifacts/share/guest/* /host${urunc_guest_dir}/
 }
 
 # Largest value accepted for integer configuration fields. TOML integers are
@@ -333,6 +346,10 @@ function install_urunc_config() {
     # still sets it either way.
     if ! printf '%s\n' "${hypervisors[@]}" | grep -qx hluk; then
         sed -i '\|^path = "/opt/urunc/bin/hluk"$|d' /host${urunc_config_file}
+    fi
+    # Likewise for hvi
+    if ! grep -qx hvi <<< "$(printf '%s\n' "${hypervisors[@]}")"; then
+        sed -i '\|^path = "/opt/urunc/bin/hvi"$|d' /host${urunc_config_file}
     fi
     override_urunc_config_from_env "/host${urunc_config_file}"
     echo "urunc configuration file installed at ${urunc_config_file}"
@@ -662,6 +679,10 @@ function configure_containerd() {
     # in a single pass
     local filter="${runtime_table}.runtime_type = ${runtime_type}"
     filter="${filter} | ${runtime_table}.container_annotations = [\"com.urunc.unikernel.*\"]"
+    # A pod sets bootKernel, bootInitrd and the other runtime-only annotations
+    # in its metadata, which reaches urunc only as pod annotations. urunc takes
+    # the host paths among them only under [runtime] annotation_host_dirs.
+    filter="${filter} | ${runtime_table}.pod_annotations = [\"com.urunc.unikernel.*\"]"
     local debug_level=""
     if [ "${DEBUG}" == "true" ]; then
         # The drop-in file was just emptied, so only the configuration itself

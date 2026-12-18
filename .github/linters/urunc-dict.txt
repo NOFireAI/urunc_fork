@@ -649,3 +649,4 @@ serviceaccount
 uids
 upperdir
 userxattr
+oras

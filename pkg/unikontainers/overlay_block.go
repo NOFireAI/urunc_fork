@@ -93,6 +93,9 @@ type overlayBlockRootfs struct {
 	upper   string
 	exports []overlayBlockExport
 	files   []types.InitrdFile
+	// root is what id 0 of urunc's user namespace is, which decides whether
+	// a volume it owns is mapped onto (see virtiofsIDTranslations).
+	root nsRoot
 }
 
 // overlayBlockExport is one directory volume, served by its own virtiofsd.
@@ -149,6 +152,7 @@ func (o *overlayBlockRootfs) preSetup() error {
 	if err != nil {
 		return err
 	}
+	o.root = currentNSRoot()
 	if len(o.exports) > 0 && !fileExists(o.vfsdConfig.Path) {
 		return fmt.Errorf("%s=%s needs virtiofsd for its directory volumes, and %q is missing",
 			annotRootfsMode, RootfsModeOverlayBlock, o.vfsdConfig.Path)
@@ -201,6 +205,13 @@ func (o *overlayBlockRootfs) preStartCmd() []string {
 func (o *overlayBlockRootfs) virtiofsExports() ([]types.VirtiofsExport, [][]string) {
 	var exports []types.VirtiofsExport
 	var cmds [][]string
+	root := o.root
+	if root.uid && virtiofsdFileHandles(o.vfsdConfig.Options) {
+		// virtiofsd keeps DAC_READ_SEARCH for file handles and refuses to
+		// drop it, so it would not start as the namespace's root.
+		uniklog.Warnf("virtiofs id-map: the virtiofsd options turn --inode-file-handles on, so a volume owned by the root of urunc's rootless namespace is not mapped onto")
+		root.uid = false
+	}
 	for _, e := range o.exports {
 		sock := "/tmp/vfs-" + e.tag + ".sock"
 		exports = append(exports, types.VirtiofsExport{Tag: e.tag, Socket: sock})
@@ -208,7 +219,7 @@ func (o *overlayBlockRootfs) virtiofsExports() ([]types.VirtiofsExport, [][]stri
 		if o.vfsdConfig.Options != "" {
 			argv = append(argv, strings.Fields(o.vfsdConfig.Options)...)
 		}
-		argv = append(argv, supportedIDTranslations(o.vfsdConfig.Path, virtiofsIDTranslations([]bindMountOwner{e.owner}, o.containerUID, o.containerGID))...)
+		argv = append(argv, supportedIDTranslations(o.vfsdConfig.Path, virtiofsIDTranslations([]bindMountOwner{e.owner}, o.containerUID, o.containerGID, root))...)
 		cmds = append(cmds, argv)
 	}
 	return exports, cmds

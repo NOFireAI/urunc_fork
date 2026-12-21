@@ -244,6 +244,7 @@ func TestVirtiofsIDTranslations(t *testing.T) {
 		name       string
 		owners     []bindMountOwner
 		gUID, gGID uint32
+		root       nsRoot
 		want       []string
 	}{
 		{
@@ -314,12 +315,48 @@ func TestVirtiofsIDTranslations(t *testing.T) {
 				"--translate-uid", "map:500:1000:1",
 			},
 		},
+		{
+			name:   "a root-owned volume of a rootless namespace maps onto its root",
+			owners: []bindMountOwner{{uid: 0, gid: 0}},
+			gUID:   500, gGID: 500,
+			root: nsRoot{uid: true, gid: true},
+			want: []string{
+				"--translate-uid", "map:500:0:1", virtiofsdNoCaps,
+				"--translate-gid", "map:500:0:1",
+			},
+		},
+		{
+			name:   "only the ids whose 0 is unprivileged map onto 0",
+			owners: []bindMountOwner{{uid: 0, gid: 0}},
+			gUID:   500, gGID: 500,
+			root: nsRoot{gid: true},
+			want: []string{
+				"--translate-gid", "map:500:0:1",
+			},
+		},
+		{
+			name:   "a rootless namespace still maps a non-root owner as before",
+			owners: []bindMountOwner{{uid: 1000, gid: 1000}},
+			gUID:   500, gGID: 500,
+			root: nsRoot{uid: true, gid: true},
+			want: []string{
+				"--translate-uid", "map:500:1000:1",
+				"--translate-gid", "map:500:1000:1",
+			},
+		},
+		{
+			name:   "a root container of a rootless namespace gets no map",
+			owners: []bindMountOwner{{uid: 0, gid: 0}},
+			gUID:   0, gGID: 0,
+			root: nsRoot{uid: true, gid: true},
+			want: nil,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := virtiofsIDTranslations(tt.owners, tt.gUID, tt.gGID)
+			got := virtiofsIDTranslations(tt.owners, tt.gUID, tt.gGID, tt.root)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -469,4 +506,49 @@ func TestSharedfsRootfsNoIDTranslation(t *testing.T) {
 	require.NotNil(t, cred)
 	assert.Equal(t, uint32(uid), cred.Uid)
 	assert.Equal(t, uint32(gid), cred.Gid)
+}
+
+func TestIDZeroUnprivileged(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		data string
+		want bool
+	}{
+		{name: "initial namespace", data: "         0          0 4294967295\n", want: false},
+		{name: "rootlesskit", data: "         0       1000          1\n         1     100000      65536\n", want: true},
+		{name: "root of the parent", data: "0 0 1\n1 100000 65536\n", want: false},
+		{name: "unprivileged LXC container", data: "0 1000000 1000000000\n", want: false},
+		{name: "docker userns-remap", data: "0 100000 65536\n", want: false},
+		{name: "id 0 on a later line", data: "1 100000 65536\n0 1000 1\n", want: true},
+		{name: "no id 0", data: "1 100000 65536\n", want: false},
+		{name: "empty", data: "", want: false},
+		{name: "garbage", data: "0 x 1\n", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "uid_map")
+			require.NoError(t, os.WriteFile(path, []byte(tt.data), 0o600))
+			assert.Equal(t, tt.want, idZeroUnprivileged(path))
+		})
+	}
+	assert.False(t, idZeroUnprivileged(filepath.Join(t.TempDir(), "missing")))
+}
+
+func TestVirtiofsdFileHandles(t *testing.T) {
+	t.Parallel()
+
+	for opts, want := range map[string]bool{
+		"":                              false,
+		"--cache always --sandbox none": false,
+		"--inode-file-handles=never":    false,
+		"--inode-file-handles never":    false,
+		"--inode-file-handles=prefer":   true,
+		"--sandbox none --inode-file-handles mandatory": true,
+		"--inode-file-handles":                          false,
+	} {
+		assert.Equal(t, want, virtiofsdFileHandles(opts), opts)
+	}
 }

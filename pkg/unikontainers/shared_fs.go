@@ -244,10 +244,12 @@ type bindMountOwner struct {
 // root is the exception to the second rule. Under a rootless containerd urunc
 // runs in a user namespace whose root is the unprivileged user who started it,
 // so that user's own directories are owned by uid 0 there. When root says that
-// id 0 is such a user, a volume owned by 0 is mapped onto like any other, and
-// virtiofsd runs as 0 with every capability dropped (virtiofsdNoCaps): it then
-// has that user's rights on the volume and nothing more, as virtiofsd running
-// as any other owner has.
+// id 0 is such a user (see idZeroUnprivileged), a volume owned by 0 is mapped
+// onto like any other. virtiofsd then runs as uid 0 of the namespace with
+// every capability dropped (virtiofsdNoCaps), so it has that user's rights on
+// the volume and no more, as virtiofsd running as any other owner has. With
+// --inode-file-handles on it cannot drop them all, and the caller passes no
+// uid root (see overlayBlockRootfs.virtiofsExports).
 func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32, root nsRoot) []string {
 	var args []string
 	if gUID != 0 {
@@ -278,17 +280,11 @@ func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32, root nsR
 	return args
 }
 
-// virtiofsdNoCaps drops every capability virtiofsd keeps when it runs as uid
-// 0: the list of drop_capabilities in virtiofsd 1.13, and DAC_READ_SEARCH,
-// which it adds for --inode-file-handles. virtiofsd that runs as root's uid
-// and keeps them would override the permissions of every file of the volume,
-// and could make files of any owner. Without them it is an ordinary process
-// whose uid owns the volume. virtiofsd refuses to start when the options turn
-// file handles on and DAC_READ_SEARCH is dropped, so urunc does not map onto
-// the namespace's root then (see overlayBlockRootfs.virtiofsExports). Without
-// CAP_SETPCAP virtiofsd
-// cannot clear its bounding set, but it still drops the rest, and the bounding
-// set matters only to an execve, which virtiofsd never makes.
+// virtiofsdNoCaps drops every capability virtiofsd keeps as uid 0: the list
+// of drop_capabilities in virtiofsd 1.13, and DAC_READ_SEARCH, which it adds
+// for --inode-file-handles. Without CAP_SETPCAP virtiofsd cannot clear its
+// bounding set, but it still drops the rest, and the bounding set matters only
+// to an execve, which virtiofsd never makes.
 const virtiofsdNoCaps = "--modcaps=-chown:-dac_override:-fowner:-fsetid:-setgid:-setuid:-mknod:-setfcap:-dac_read_search"
 
 // virtiofsdFileHandles tells whether the virtiofsd options opts turn
@@ -312,7 +308,7 @@ func virtiofsdFileHandles(opts string) bool {
 }
 
 // nsRoot says, for uids and gids each, whether id 0 of urunc's user namespace
-// is the one id of an unprivileged user, as it is under rootlesskit.
+// is the one id of an unprivileged user (see idZeroUnprivileged).
 type nsRoot struct {
 	uid bool
 	gid bool
@@ -328,15 +324,11 @@ func currentNSRoot() nsRoot {
 
 // idZeroUnprivileged tells whether the id map at path, a /proc/<pid>/uid_map or
 // gid_map, maps id 0 alone onto an id other than 0 of the parent namespace, as
-// rootlesskit maps the user who started it. The initial namespace maps 0 onto
-// 0, and so does a namespace whose root is the root of its parent. A namespace
-// that maps a range from 0 onto other ids, as an unprivileged LXC or Incus
-// container or a Docker userns-remap does, has a root of its own: a rootful
-// containerd in it owns its system files as 0, and a volume of those is not
-// handed to a container user. A map that cannot be read or parsed is taken to
-// be none of these. Only the parent namespace is seen: a parent that is itself
-// not the initial namespace, and maps the id it gives us onto its own root, is
-// not.
+// rootlesskit does. The initial namespace maps 0 onto 0. A namespace that maps
+// a range from 0, as an unprivileged LXC container or a Docker userns-remap
+// does, has a root of its own, which owns that namespace's system files. A map
+// that cannot be read or parsed counts as neither. Only the parent namespace
+// is seen, not what the parent maps the id onto in turn.
 func idZeroUnprivileged(path string) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {

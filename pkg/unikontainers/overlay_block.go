@@ -93,8 +93,8 @@ type overlayBlockRootfs struct {
 	upper   string
 	exports []overlayBlockExport
 	files   []types.InitrdFile
-	// root is what id 0 of urunc's user namespace is, which decides whether
-	// a volume it owns is mapped onto (see virtiofsIDTranslations).
+	// root decides whether a volume owned by 0 is mapped onto (see
+	// virtiofsIDTranslations).
 	root nsRoot
 }
 
@@ -207,8 +207,8 @@ func (o *overlayBlockRootfs) virtiofsExports() ([]types.VirtiofsExport, [][]stri
 	var cmds [][]string
 	root := o.root
 	if root.uid && virtiofsdFileHandles(o.vfsdConfig.Options) {
-		// virtiofsd keeps DAC_READ_SEARCH for file handles and refuses to
-		// drop it, so it would not start as the namespace's root.
+		// virtiofsd refuses to drop DAC_READ_SEARCH with file handles on,
+		// so it would not start as the namespace's root.
 		uniklog.Warnf("virtiofs id-map: the virtiofsd options turn --inode-file-handles on, so a volume owned by the root of urunc's rootless namespace is not mapped onto")
 		root.uid = false
 	}

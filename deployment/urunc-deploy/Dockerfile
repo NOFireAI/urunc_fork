@@ -114,39 +114,25 @@ RUN ARCH=$(uname -m) && \
 WORKDIR /artifacts
 RUN cp /hvi .
 
-# urunit is the one binary of the container boot initrd: the early init, the
-# supervisor and the exec agent of the guest. The exec agent has to speak the
-# protocol of the urunc built above, so urunit is built from the commit that
-# packaging/container-initrd/urunit.pin names, the way build-urunit.sh builds
-# it: the same Alpine image, musl and the static target. build-urunit.sh
-# itself starts a container, which a build stage cannot do.
-FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS urunit-builder
-RUN apk update && apk add --no-cache build-base git linux-headers
-COPY packaging/container-initrd/urunit.pin /urunit.pin
-RUN . /urunit.pin && \
-    git init -q /urunit && \
-    git -C /urunit fetch -q --depth 1 "${URUNIT_REPO}" "${URUNIT_REF}" && \
-    git -C /urunit checkout -q FETCH_HEAD && \
-    test "$(git -C /urunit rev-parse HEAD)" = "${URUNIT_REF}" && \
-    make -C /urunit static BUILD_DIR=/urunit/dist
-WORKDIR /artifacts
-RUN cp /urunit/dist/urunit_static ./urunit
-
 # The kernel and the initrd that boot an unmodified container image
-# (com.urunc.unikernel.bootKernel and bootInitrd). The initrd is built here
-# by build-container-initrd.sh from the urunit above, so it always matches
-# the urunc in this image. The kernel is pulled by digest, and each digest
-# names the artifact of one architecture. The artifact also carries an
-# initrd, which is left out.
+# (com.urunc.unikernel.bootKernel and bootInitrd), pulled by digest as one
+# artifact. Each digest names the artifact of one architecture.
+#
+# The initrd is urunit, and its exec agent has to speak the protocol of the
+# urunc built above. So a move of packaging/container-initrd/urunit.pin needs
+# an artifact built from that urunit, and its digests here. When the
+# artifact's bundle.json records the urunit it was built from, the build
+# fails unless that is the commit urunit.pin names.
 FROM alpine:3.21@sha256:b6a6be0ff92ab6db8acd94f5d1b7a6c2f0f5d10ce3c24af348d333ac6da80685 AS guest-builder
-RUN apk update && apk add --no-cache bash cpio curl tar
+RUN apk update && apk add --no-cache curl jq tar
 ARG ORAS_VERSION=1.3.4
-ARG GUEST_KERNEL_REPO=ghcr.io/brig-sh/boot-assets
-ARG GUEST_KERNEL_DIGEST_X86_64=sha256:a220c1481f288301fa0ec607bd1c441d81d46e7212438542bba54a312d377bee
-ARG GUEST_KERNEL_DIGEST_AARCH64=sha256:1676cc74b6c7ded2f56dec9cfef6683f31d70d8b8a856722d55478777814be14
+ARG GUEST_ASSETS_REPO=ghcr.io/brig-sh/boot-assets
+ARG GUEST_ASSETS_DIGEST_X86_64=sha256:a220c1481f288301fa0ec607bd1c441d81d46e7212438542bba54a312d377bee
+ARG GUEST_ASSETS_DIGEST_AARCH64=sha256:1676cc74b6c7ded2f56dec9cfef6683f31d70d8b8a856722d55478777814be14
+COPY packaging/container-initrd/urunit.pin /urunit.pin
 RUN ARCH=$(uname -m) && \
-    if [ "${ARCH}" = "x86_64" ]; then GOARCH=amd64; DIGEST="${GUEST_KERNEL_DIGEST_X86_64}"; KERNEL=bzImage; fi && \
-    if [ "${ARCH}" = "aarch64" ]; then GOARCH=arm64; DIGEST="${GUEST_KERNEL_DIGEST_AARCH64}"; KERNEL=Image; fi && \
+    if [ "${ARCH}" = "x86_64" ]; then GOARCH=amd64; DIGEST="${GUEST_ASSETS_DIGEST_X86_64}"; KERNEL=bzImage; fi && \
+    if [ "${ARCH}" = "aarch64" ]; then GOARCH=arm64; DIGEST="${GUEST_ASSETS_DIGEST_AARCH64}"; KERNEL=Image; fi && \
     RELEASE_URL="https://github.com/oras-project/oras/releases" && \
     ASSET="oras_${ORAS_VERSION}_linux_${GOARCH}.tar.gz" && \
     curl -fL -o "${ASSET}" "${RELEASE_URL}/download/v${ORAS_VERSION}/${ASSET}" && \
@@ -155,12 +141,20 @@ RUN ARCH=$(uname -m) && \
     tar xzf "${ASSET}" oras && \
     mkdir -p /pulled /artifacts/guest && \
     cd /pulled && \
-    /oras pull "${GUEST_KERNEL_REPO}@${DIGEST}" && \
-    test -s "${KERNEL}" && \
-    cp "${KERNEL}" /artifacts/guest/
-COPY packaging/container-initrd/build-container-initrd.sh /build-container-initrd.sh
-COPY --from=urunit-builder /artifacts/urunit /urunit
-RUN URUNIT=/urunit /build-container-initrd.sh /artifacts/guest/container-initrd
+    /oras pull "${GUEST_ASSETS_REPO}@${DIGEST}" && \
+    test -s "${KERNEL}" && test -s container-initrd && test -s bundle.json && \
+    . /urunit.pin && \
+    if jq -e '.sources | has("urunit")' bundle.json > /dev/null; then \
+        ASSETS_URUNIT_REF="$(jq -r '.sources.urunit.ref // empty' bundle.json)" && \
+        if [ "${ASSETS_URUNIT_REF}" != "${URUNIT_REF}" ]; then \
+            echo "ERROR: the guest assets carry urunit '${ASSETS_URUNIT_REF}', but urunit.pin names ${URUNIT_REF}" >&2; \
+            exit 1; \
+        fi; \
+        echo "The guest assets carry urunit ${ASSETS_URUNIT_REF}, the commit urunit.pin names"; \
+    else \
+        echo "The guest assets record no urunit commit, so the initrd is not checked against urunit.pin"; \
+    fi && \
+    cp "${KERNEL}" container-initrd /artifacts/guest/
 
 FROM quay.io/kata-containers/kata-deploy:3.15.0@sha256:fbab8bdbe910b52cf9396261f887f894cd3e71f86abe68ec11595ab7628b4a10 AS qemu-builder
 WORKDIR /artifacts

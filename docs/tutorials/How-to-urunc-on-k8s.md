@@ -285,9 +285,7 @@ During installation, the following steps take place:
       the initrd (`container-initrd`) that boot an unmodified container image
       to `/opt/urunc/share/guest`, the directory under which a pod may name
       them with the `com.urunc.unikernel.bootKernel` and
-      `com.urunc.unikernel.bootInitrd` annotations. The image build makes the
-      initrd with `packaging/container-initrd/build-container-initrd.sh`, from
-      the `urunit` commit that `urunit.pin` names.
+      `com.urunc.unikernel.bootInitrd` annotations.
     * Installs a configuration file at `/etc/urunc/config.toml`.
     * Registers `urunc` as a `containerd` runtime: with containerd 2.x through a
       drop-in file, and with containerd 1.x or k0s by adding the runtime to the

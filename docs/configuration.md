@@ -405,7 +405,24 @@ extra binary is configured as a subsection with its own default values.
   directory that its owner mounts into a container running as another uid,
   such as a project directory in a non-root agent container. A volume owned
   by `root:root`, or by the container's own uid and gid, gets no map, and the
-  container user has the rights runc gives it. These options need virtiofsd
+  container user has the rights runc gives it. Under a rootless containerd,
+  where urunc runs in a user namespace whose root is the user who started it,
+  that user's own directories are owned by root in the namespace. A volume
+  owned by that root is mapped onto it like a volume of any other owner, and
+  its virtiofsd runs as the namespace's root with every capability dropped
+  (`--modcaps`), so it has the owner's rights on the volume and no more. urunc
+  does this only when its namespace maps id 0 alone onto an id other than 0
+  of the namespace above, for both uids and gids, as rootlesskit does: never
+  for the root of the host,
+  nor for the root of a namespace that maps a range from 0, such as an
+  unprivileged LXC container. Under a rootless containerd the namespace's
+  root is also the owner of containerd's and urunc's own state, so do not
+  bind-mount that into a container that runs as another user. Leave
+  `--inode-file-handles` out of the virtiofsd `options`: file handles need a
+  capability that the map onto the namespace's root drops, so for such a
+  volume urunc passes `--inode-file-handles=never`, which overrides a
+  configured value. virtiofsd 1.14 and newer turn them on by default. The
+  `--translate-uid`/`--translate-gid` options need virtiofsd
   1.13 or newer; with an older one urunc leaves them out with a warning, and
   the volume keeps its host owner in the guest. In the `overlay-block` mode,
   bind-mount only volumes whose owner may hand them to the container user.

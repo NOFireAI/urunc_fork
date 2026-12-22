@@ -501,9 +501,9 @@ func startPreStartCmds(cmds [][]string, user specs.User, sockTimeout time.Durati
 
 // stopProcesses kills and reaps procs, the PreStartCmds of a monitor that does
 // not start, so that no virtiofsd keeps serving the container's files. After
-// the drop to the container user, a process that runs as another host user
-// (see preStartCredential) can not be signalled any more. It is left running,
-// with a warning.
+// the drop to the monitor's user (see monitorUser), a process that runs as
+// another user (see preStartCredential) can not be signalled any more. It is
+// left running, with a warning.
 func stopProcesses(procs []*os.Process) {
 	for _, p := range procs {
 		if err := p.Kill(); err != nil {

@@ -87,6 +87,10 @@ type overlayBlockRootfs struct {
 	bootInitrdHost string
 	containerUID   uint32
 	containerGID   uint32
+	// monitorUID and monitorGID are the identity the monitor runs as (see
+	// monitorUser).
+	monitorUID uint32
+	monitorGID uint32
 
 	// Set by preSetup.
 	lower   string
@@ -143,7 +147,7 @@ func (o *overlayBlockRootfs) preSetup() error {
 	if err != nil {
 		return err
 	}
-	o.upper, err = ensureUpperImage(o.mke2fs, snapshotDir, o.containerUID, o.containerGID)
+	o.upper, err = ensureUpperImage(o.mke2fs, snapshotDir, o.monitorUID, o.monitorGID)
 	if err != nil {
 		return err
 	}
@@ -774,11 +778,20 @@ func lowerImageGeometry(root string) (int, int64, error) {
 }
 
 // ensureUpperImage returns the container's writable upper disk, creating an
-// empty sparse ext4 on first use and reusing it after. The monitor runs as
-// the container user, which has to open it read-write.
+// empty sparse ext4 on first use and reusing it after. uid and gid are the
+// monitor's, which has to open it read-write. A disk that belongs to another
+// user is handed over: a urunc that ran the monitor of a rootless containerd
+// as the container user left its disks to that user.
 func ensureUpperImage(mke2fs, snapshotDir string, uid, gid uint32) (string, error) {
 	disk := filepath.Join(snapshotDir, overlayBlockUpperName)
-	if _, err := os.Stat(disk); err == nil {
+	if info, err := os.Lstat(disk); err == nil {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if ok && st.Uid == uid && st.Gid == gid {
+			return disk, nil
+		}
+		if err := os.Lchown(disk, int(uid), int(gid)); err != nil {
+			return "", fmt.Errorf("give the upper disk to %d:%d: %w", uid, gid, err)
+		}
 		return disk, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", fmt.Errorf("inspect the upper disk %s: %w", disk, err)

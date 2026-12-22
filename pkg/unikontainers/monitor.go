@@ -84,7 +84,9 @@ func runMonitor(metrics m.Writer, ms monitorSpec) (netOwner bool, err error) {
 		return netOwner, err
 	}
 
-	netArgs, err := guestNet(ms.GatewayNet, vmm.UsesTUNTAP(), ms.NetworkType, ms.User.UID, ms.User.GID)
+	monUser := ms.monitorUser()
+
+	netArgs, err := guestNet(ms.GatewayNet, vmm.UsesTUNTAP(), ms.NetworkType, monUser.UID, monUser.GID)
 	if err != nil {
 		return false, fmt.Errorf("failed to setup network: %w", err)
 	}
@@ -143,21 +145,21 @@ func runMonitor(metrics m.Writer, ms monitorSpec) (netOwner bool, err error) {
 	// The monitor binds its vsock multiplexer socket after the drop below.
 	// Give it a directory of its own first, as Exec does.
 	if needsMonitorSockDir(hypervisors.VmmType(ms.MonitorType), ms.ExecArgs, vmm.SupportsControlSocket()) {
-		if err = makeMonitorSockDir(ms.User); err != nil {
+		if err = makeMonitorSockDir(monUser); err != nil {
 			return netOwner, err
 		}
 	}
 
-	// Drop to the container user, which also clears the capabilities the tap
+	// Drop to the monitor's user, which also clears the capabilities the tap
 	// device needed. From here on the monitor runs unprivileged.
-	err = setupUser(ms.User)
+	err = setupMonitorUser(monUser, ms.User)
 	if err != nil {
 		return netOwner, err
 	}
-	warnGatewayAccess(ms.GatewayNet, ms.User)
+	warnGatewayAccess(ms.GatewayNet, monUser)
 	metrics.Capture(m.TS17)
 
-	// Create the socket directory after setupUser, so the monitor's user owns
+	// Create the socket directory after setupMonitorUser, so the monitor's user owns
 	// it and a non-root monitor can bind there. The monitor creates the socket.
 	if vmm.SupportsControlSocket() && ms.ExecArgs.SocketPath != "" {
 		if err = prepareControlSocket(ms.ExecArgs.SocketPath); err != nil {

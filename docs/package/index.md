@@ -187,8 +187,9 @@ Apart from the above, `urunc` accepts the following optional annotations:
   socket is bind-mounted read-only into the monitor's rootfs, and urunc
   refuses a path that is not a socket, a symlink included, when the
   container is created and again when it mounts it. hvi connects as the
-  container's user, which needs write permission on the socket: urunc warns
-  when it has none. hvi does not fail on a gateway it cannot reach, but
+  container's user, or under a rootless containerd as the user who started
+  it. That user needs write permission on the socket: urunc warns when it
+  has none. hvi does not fail on a gateway it cannot reach, but
   boots the guest on a stub network with no way out, which is what a socket
   left by a gateway that has stopped leads to. Like the boot annotations,
   these are accepted only at runtime, never from `urunc.json`, and the shim

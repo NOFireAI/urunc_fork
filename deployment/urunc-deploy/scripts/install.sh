@@ -343,8 +343,11 @@ function install_urunc_config() {
     # The path of hluk is only kept when urunc-deploy installed it: until now
     # hluk went on the PATH by hand, and a configured path that does not exist
     # would hide a binary that does. URUNC_MONITORS_HYPERLIGHT_UNIKRAFT_PATH
-    # still sets it either way.
-    if ! printf '%s\n' "${hypervisors[@]}" | grep -qx hluk; then
+    # still sets it either way. grep reads a here-string and not a pipe:
+    # a grep -q exits at its first match, and a writer that is still writing
+    # then ends with a broken pipe. With pipefail that fails the pipeline,
+    # which would delete the path of a monitor that is installed.
+    if ! grep -qx hluk <<< "$(printf '%s\n' "${hypervisors[@]}")"; then
         sed -i '\|^path = "/opt/urunc/bin/hluk"$|d' /host${urunc_config_file}
     fi
     # Likewise for hvi

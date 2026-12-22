@@ -679,10 +679,17 @@ function configure_containerd() {
     # in a single pass
     local filter="${runtime_table}.runtime_type = ${runtime_type}"
     filter="${filter} | ${runtime_table}.container_annotations = [\"com.urunc.unikernel.*\"]"
-    # A pod sets bootKernel, bootInitrd and the other runtime-only annotations
-    # in its metadata, which reaches urunc only as pod annotations. urunc takes
-    # the host paths among them only under [runtime] annotation_host_dirs.
-    filter="${filter} | ${runtime_table}.pod_annotations = [\"com.urunc.unikernel.*\"]"
+    # A pod names its boot files, its monitor and its root mode in its
+    # metadata, which reaches urunc only as pod annotations. Only these four
+    # are forwarded: a wildcard would let every pod author set any urunc
+    # annotation, such as binary, block or netAddress. urunc takes the two
+    # host paths among them only under [runtime] annotation_host_dirs.
+    local pod_annotations=""
+    local annotation
+    for annotation in hypervisor bootKernel bootInitrd rootfsMode; do
+        pod_annotations="${pod_annotations:+${pod_annotations}, }\"com.urunc.unikernel.${annotation}\""
+    done
+    filter="${filter} | ${runtime_table}.pod_annotations = [${pod_annotations}]"
     local debug_level=""
     if [ "${DEBUG}" == "true" ]; then
         # The drop-in file was just emptied, so only the configuration itself

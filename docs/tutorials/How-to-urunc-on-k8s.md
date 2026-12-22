@@ -299,8 +299,10 @@ During installation, the following steps take place:
       configuration, named `config-v3.toml.tmpl` with containerd 2.x.
       Do not edit the `urunc-deploy.toml` drop-in file: `urunc-deploy` rewrites
       it on every install and deletes it on uninstall. The runtime forwards
-      the `com.urunc.unikernel.*` annotations of both containers and pods, so
-      a pod can set them in its metadata.
+      four annotations of a pod's metadata to `urunc`:
+      `com.urunc.unikernel.hypervisor`, `bootKernel`, `bootInitrd` and
+      `rootfsMode`. The other `com.urunc.unikernel.*` annotations still come
+      from the container image.
     * Restarts `containerd`, if necessary.
     * Labels the Node with label `urunc.io/urunc-runtime=true`.
 - Finally, `urunc` is added as a runtime class in Kubernetes.

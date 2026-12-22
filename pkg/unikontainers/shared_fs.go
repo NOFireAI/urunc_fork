@@ -247,9 +247,9 @@ type bindMountOwner struct {
 // id 0 is such a user (see idZeroUnprivileged), a volume owned by 0 is mapped
 // onto like any other. virtiofsd then runs as uid 0 of the namespace with
 // every capability dropped (virtiofsdNoCaps), so it has that user's rights on
-// the volume and no more, as virtiofsd running as any other owner has. With
-// --inode-file-handles on it cannot drop them all, and the caller passes no
-// uid root (see overlayBlockRootfs.virtiofsExports).
+// the volume and no more, as virtiofsd running as any other owner has. It
+// cannot drop them all with file handles on, so they are turned off
+// (virtiofsdNoFileHandles).
 func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32, root nsRoot) []string {
 	var args []string
 	if gUID != 0 {
@@ -260,7 +260,7 @@ func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32, root nsR
 			if o.uid != gUID {
 				args = append(args, "--translate-uid", fmt.Sprintf("map:%d:%d:1", gUID, o.uid))
 				if o.uid == 0 {
-					args = append(args, virtiofsdNoCaps)
+					args = append(args, virtiofsdNoFileHandles, virtiofsdNoCaps)
 				}
 			}
 			break
@@ -287,25 +287,12 @@ func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32, root nsR
 // to an execve, which virtiofsd never makes.
 const virtiofsdNoCaps = "--modcaps=-chown:-dac_override:-fowner:-fsetid:-setgid:-setuid:-mknod:-setfcap:-dac_read_search"
 
-// virtiofsdFileHandles tells whether the virtiofsd options opts turn
-// --inode-file-handles on, with a value other than never, in either the
-// "--opt=value" or the "--opt value" form.
-func virtiofsdFileHandles(opts string) bool {
-	f := strings.Fields(opts)
-	for i, a := range f {
-		val, ok := strings.CutPrefix(a, "--inode-file-handles=")
-		if !ok {
-			if a != "--inode-file-handles" || i+1 >= len(f) {
-				continue
-			}
-			val = f[i+1]
-		}
-		if val != "never" {
-			return true
-		}
-	}
-	return false
-}
+// virtiofsdNoFileHandles turns file handles off. virtiofsd needs
+// DAC_READ_SEARCH for them and exits when virtiofsdNoCaps drops it. They are
+// off by default in virtiofsd 1.13, but on ("prefer") since 1.14. virtiofsd
+// takes the last value of a repeated option, so this one, which comes after the
+// configured options, wins over theirs.
+const virtiofsdNoFileHandles = "--inode-file-handles=never"
 
 // nsRoot says, for uids and gids each, whether id 0 of urunc's user namespace
 // is the one id of an unprivileged user (see idZeroUnprivileged).

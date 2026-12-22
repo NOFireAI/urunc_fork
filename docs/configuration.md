@@ -416,10 +416,12 @@ extra binary is configured as a subsection with its own default values.
   nor for the root of a namespace that maps a range from 0, such as an
   unprivileged LXC container. Under a rootless containerd the namespace's
   root is also the owner of containerd's and urunc's own state, so do not
-  bind-mount that into a container that runs as another user. When the
-  virtiofsd options turn `--inode-file-handles` on, which keeps a capability
-  the map drops, urunc maps no volume onto the namespace's root, with a
-  warning. These options need virtiofsd
+  bind-mount that into a container that runs as another user. Leave
+  `--inode-file-handles` out of the virtiofsd `options`: file handles need a
+  capability that the map onto the namespace's root drops, so for such a
+  volume urunc passes `--inode-file-handles=never`, which overrides a
+  configured value. virtiofsd 1.14 and newer turn them on by default. The
+  `--translate-uid`/`--translate-gid` options need virtiofsd
   1.13 or newer; with an older one urunc leaves them out with a warning, and
   the volume keeps its host owner in the guest. In the `overlay-block` mode,
   bind-mount only volumes whose owner may hand them to the container user.

@@ -231,14 +231,14 @@ func TestOverlayBlockGuestFiles(t *testing.T) {
 	_, cmds = rootless.virtiofsExports()
 	assert.Equal(t, []string{vfsd, "--socket-path=/tmp/vfs-share0.sock", "--shared-dir", "/urunc-shares/0",
 		"--cache", "always", "--sandbox", "none",
-		"--translate-uid", "map:1000:0:1", virtiofsdNoCaps, "--translate-gid", "map:1000:0:1"}, cmds[0])
-	// virtiofsd with file handles keeps DAC_READ_SEARCH, so it is not run as
-	// the namespace's root: the volume gets no uid map.
+		"--translate-uid", "map:1000:0:1", virtiofsdNoFileHandles, virtiofsdNoCaps, "--translate-gid", "map:1000:0:1"}, cmds[0])
+	// virtiofsd takes the last --inode-file-handles, so urunc's comes after the
+	// one of the configured options.
 	handles := rootless
 	handles.vfsdConfig.Options = "--cache always --sandbox none --inode-file-handles=prefer"
 	_, cmds = handles.virtiofsExports()
-	assert.NotContains(t, cmds[0], "--translate-uid")
-	assert.NotContains(t, cmds[0], virtiofsdNoCaps)
+	assert.Equal(t, []string{"--inode-file-handles=prefer",
+		"--translate-uid", "map:1000:0:1", virtiofsdNoFileHandles, virtiofsdNoCaps, "--translate-gid", "map:1000:0:1"}, cmds[0][8:])
 	// The same volume under a rootful containerd is root's, and gets no map.
 	rootful := rootless
 	rootful.root = nsRoot{}

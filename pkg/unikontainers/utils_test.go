@@ -128,7 +128,7 @@ func TestPreStartCredential(t *testing.T) {
 		},
 		{
 			name: "mapped onto the root of a rootless namespace",
-			argv: append(vfsd, "--translate-uid", "map:1000:0:1", virtiofsdNoCaps, "--translate-gid", "map:1001:0:1"),
+			argv: append(vfsd, "--translate-uid", "map:1000:0:1", virtiofsdNoFileHandles, virtiofsdNoCaps, "--translate-gid", "map:1001:0:1"),
 			user: user,
 			want: &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{2000}},
 		},

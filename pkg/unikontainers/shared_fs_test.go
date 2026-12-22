@@ -321,7 +321,7 @@ func TestVirtiofsIDTranslations(t *testing.T) {
 			gUID:   500, gGID: 500,
 			root: nsRoot{uid: true, gid: true},
 			want: []string{
-				"--translate-uid", "map:500:0:1", virtiofsdNoCaps,
+				"--translate-uid", "map:500:0:1", virtiofsdNoFileHandles, virtiofsdNoCaps,
 				"--translate-gid", "map:500:0:1",
 			},
 		},
@@ -535,20 +535,4 @@ func TestIDZeroUnprivileged(t *testing.T) {
 		})
 	}
 	assert.False(t, idZeroUnprivileged(filepath.Join(t.TempDir(), "missing")))
-}
-
-func TestVirtiofsdFileHandles(t *testing.T) {
-	t.Parallel()
-
-	for opts, want := range map[string]bool{
-		"":                              false,
-		"--cache always --sandbox none": false,
-		"--inode-file-handles=never":    false,
-		"--inode-file-handles never":    false,
-		"--inode-file-handles=prefer":   true,
-		"--sandbox none --inode-file-handles mandatory": true,
-		"--inode-file-handles":                          false,
-	} {
-		assert.Equal(t, want, virtiofsdFileHandles(opts), opts)
-	}
 }

@@ -205,13 +205,6 @@ func (o *overlayBlockRootfs) preStartCmd() []string {
 func (o *overlayBlockRootfs) virtiofsExports() ([]types.VirtiofsExport, [][]string) {
 	var exports []types.VirtiofsExport
 	var cmds [][]string
-	root := o.root
-	if root.uid && virtiofsdFileHandles(o.vfsdConfig.Options) {
-		// virtiofsd refuses to drop DAC_READ_SEARCH with file handles on,
-		// so it would not start as the namespace's root.
-		uniklog.Warnf("virtiofs id-map: the virtiofsd options turn --inode-file-handles on, so a volume owned by the root of urunc's rootless namespace is not mapped onto")
-		root.uid = false
-	}
 	for _, e := range o.exports {
 		sock := "/tmp/vfs-" + e.tag + ".sock"
 		exports = append(exports, types.VirtiofsExport{Tag: e.tag, Socket: sock})
@@ -219,7 +212,7 @@ func (o *overlayBlockRootfs) virtiofsExports() ([]types.VirtiofsExport, [][]stri
 		if o.vfsdConfig.Options != "" {
 			argv = append(argv, strings.Fields(o.vfsdConfig.Options)...)
 		}
-		argv = append(argv, supportedIDTranslations(o.vfsdConfig.Path, virtiofsIDTranslations([]bindMountOwner{e.owner}, o.containerUID, o.containerGID, root))...)
+		argv = append(argv, supportedIDTranslations(o.vfsdConfig.Path, virtiofsIDTranslations([]bindMountOwner{e.owner}, o.containerUID, o.containerGID, o.root))...)
 		cmds = append(cmds, argv)
 	}
 	return exports, cmds

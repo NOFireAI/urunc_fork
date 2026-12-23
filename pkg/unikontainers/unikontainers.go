@@ -881,9 +881,10 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 	// TODO handle other types of mounts too
 	// The OCI spec makes process optional, and a spec without one runs the
 	// guest's process as root.
-	var user specs.User
+	var user, monUser specs.User
 	if u.Spec.Process != nil {
 		user = u.Spec.Process.User
+		monUser = monitorUser(user, rootfsParams.Type, rootlessNS())
 	}
 	var mounts []specs.Mount
 	switch rootfsParams.Type {
@@ -924,6 +925,8 @@ func (u *Unikontainer) newRootfsBuilder(containerRootfs string, rootfsParams typ
 			bootInitrdHost: u.State.Annotations[annotBootInitrd],
 			containerUID:   user.UID,
 			containerGID:   user.GID,
+			monitorUID:     monUser.UID,
+			monitorGID:     monUser.GID,
 		}, nil
 	case "initrd":
 		return initrdRootfs{
@@ -1446,8 +1449,10 @@ func (u *Unikontainer) Exec(metrics m.Writer) (retErr error) {
 		return err
 	}
 
+	monUser := monitorUser(u.Spec.Process.User, rootfsParams.Type, rootlessNS())
+
 	// handle network
-	netArgs, err := guestNet(ms.GatewayNet, vmm.UsesTUNTAP(), u.getNetworkType(), u.Spec.Process.User.UID, u.Spec.Process.User.GID)
+	netArgs, err := guestNet(ms.GatewayNet, vmm.UsesTUNTAP(), u.getNetworkType(), monUser.UID, monUser.GID)
 	if err != nil {
 		uniklog.Errorf("failed to setup network: %v", err)
 		return err
@@ -1558,7 +1563,7 @@ func (u *Unikontainer) Exec(metrics m.Writer) (retErr error) {
 	// container, else the container user or the host owner the container user
 	// is mapped onto. Its vhost-user socket belongs to that identity; while
 	// still root, wait for it and relax its mode so the monitor can connect
-	// after dropping to the container user. If the monitor does not start,
+	// after dropping to its own user. If the monitor does not start,
 	// stop what was spawned.
 	preStart, err := startPreStartCmds(append([][]string{monRes.PreStartCmd}, monRes.PreStartCmds...), u.Spec.Process.User, 5*time.Second)
 	defer func() {
@@ -1575,20 +1580,20 @@ func (u *Unikontainer) Exec(metrics m.Writer) (retErr error) {
 	// directory of its own first, or an image whose user is not root cannot
 	// create the socket and the monitor fails to boot.
 	if needsMonitorSockDir(hypervisors.VmmType(ms.MonitorType), vmmArgs, vmm.SupportsControlSocket()) {
-		if err = makeMonitorSockDir(u.Spec.Process.User); err != nil {
+		if err = makeMonitorSockDir(monUser); err != nil {
 			return err
 		}
 	}
 
 	// uid/gid
 	// Setup uid, gid and additional groups for the monitor process
-	err = setupUser(u.Spec.Process.User)
+	err = setupMonitorUser(monUser, u.Spec.Process.User)
 	if err != nil {
 		return err
 	}
-	warnGatewayAccess(ms.GatewayNet, u.Spec.Process.User)
+	warnGatewayAccess(ms.GatewayNet, monUser)
 
-	// Create the socket directory after setupUser, so the monitor's user owns
+	// Create the socket directory after setupMonitorUser, so the monitor's user owns
 	// it and a non-root monitor can bind there. The monitor creates the socket.
 	if vmm.SupportsControlSocket() && vmmArgs.SocketPath != "" {
 		if err = prepareControlSocket(vmmArgs.SocketPath); err != nil {
@@ -1787,6 +1792,66 @@ func prepareMonitorSockDir(monRootfs string, user specs.User) error {
 	defer dir.Close()
 	if err := unix.Fchownat(int(dir.Fd()), "", int(user.UID), int(user.GID), unix.AT_EMPTY_PATH); err != nil {
 		return fmt.Errorf("could not give %s in the monitor rootfs to %d:%d: %w", constants.MonitorSockDir, user.UID, user.GID, err)
+	}
+	return nil
+}
+
+// monitorUser returns the user the monitor runs as, for a container whose
+// process runs as user and whose guest rootfs is of rootfsType. rootless says
+// whether urunc runs under a rootless containerd (see rootlessNS).
+//
+// It is the container's user, except under a rootless containerd. There that
+// user is a subordinate id of the user who started containerd, and the host
+// gives it nothing: it can open neither /dev/kvm nor the socket of a network
+// gateway. The root of the namespace is that unprivileged user, so the monitor
+// runs as it, without capabilities (see setupMonitorUser). The guest still
+// runs its process as the container's user.
+//
+// With 9pfs the monitor itself serves the container's files to the guest, so
+// its user decides what the guest may do to them and stays the container's.
+func monitorUser(user specs.User, rootfsType string, rootless bool) specs.User {
+	if !rootless || user.UID == 0 || rootfsType == "9pfs" {
+		return user
+	}
+	return rootlessMonitorUser()
+}
+
+// rootlessMonitorUser is the root of a rootless namespace, with its own group
+// alone. Without a group here the monitor would keep the ones it inherits from
+// the user who started containerd, and with docker among them, a guest that
+// breaks out of its monitor would be root on the host. The user's kvm group
+// goes too, so /dev/kvm has to be open to the user itself.
+func rootlessMonitorUser() specs.User {
+	return specs.User{AdditionalGids: []uint32{0}}
+}
+
+// setupMonitorUser makes the calling thread run as monUser, the user of the
+// monitor of a container whose process runs as user. The switch to a user
+// other than root clears the capabilities. A monitor that runs as root in
+// place of such a user (see monitorUser) must not keep them either.
+func setupMonitorUser(monUser, user specs.User) error {
+	if err := setupUser(monUser); err != nil {
+		return err
+	}
+	if monUser.UID != 0 || user.UID == 0 {
+		return nil
+	}
+	return dropCapabilities()
+}
+
+// dropCapabilities clears the capabilities of the calling thread, to which the
+// caller has locked its goroutine, for good. An execve as uid 0 would give
+// them back; under no_new_privs it gives no more than the thread has. Unlike
+// emptying the bounding set, that takes no CAP_SETPCAP, which a libcontainer
+// monitor has only when the container does.
+func dropCapabilities() error {
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("could not set no_new_privs: %w", err)
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var none [2]unix.CapUserData
+	if err := unix.Capset(&hdr, &none[0]); err != nil {
+		return fmt.Errorf("could not drop the capabilities: %w", err)
 	}
 	return nil
 }

@@ -44,9 +44,21 @@ type monitorSpec struct {
 	NetworkType   string                `json:"networkType"`
 	DNSServer     string                `json:"dnsServer,omitempty"`
 	GatewayNet    *types.NetDevParams   `json:"gatewayNet,omitempty"`
-	User          specs.User            `json:"user"`
-	PreStartCmd   []string              `json:"preStartCmd,omitempty"`
-	PreStartCmds  [][]string            `json:"preStartCmds,omitempty"`
+	// User is the container's user, which the guest runs its process as.
+	User specs.User `json:"user"`
+	// MonitorAsRoot says that the monitor runs as root in place of User; see
+	// monitorUser. A spec without it keeps the monitor on User.
+	MonitorAsRoot bool       `json:"monitorAsRoot,omitempty"`
+	PreStartCmd   []string   `json:"preStartCmd,omitempty"`
+	PreStartCmds  [][]string `json:"preStartCmds,omitempty"`
+}
+
+// monitorUser returns the user the monitor runs as.
+func (ms monitorSpec) monitorUser() specs.User {
+	if ms.MonitorAsRoot {
+		return rootlessMonitorUser()
+	}
+	return ms.User
 }
 
 // writeMonitorSpec builds the monitor spec and writes it into the monitor rootfs.
@@ -55,6 +67,7 @@ func (u *Unikontainer) writeMonitorSpec(rootfsParams types.RootfsParams, monRes 
 
 	mSpec.NetworkType = u.getNetworkType()
 	mSpec.User = u.Spec.Process.User
+	mSpec.MonitorAsRoot = mSpec.User.UID != 0 && monitorUser(mSpec.User, rootfsParams.Type, rootlessNS()).UID == 0
 
 	// The post-pivot process sees the monitor rootfs as "/", so the guest rootfs
 	// path it is handed has to be relative to it.
@@ -81,7 +94,7 @@ func (u *Unikontainer) writeMonitorSpec(rootfsParams types.RootfsParams, monRes 
 	}
 
 	// The monitor runs with the container's capabilities only, so it can
-	// give its socket directory to the container user only when the
+	// give its socket directory to the monitor's user only when the
 	// container has CAP_CHOWN. Make the directory for it now, as root.
 	vmmType := hypervisors.VmmType(mSpec.MonitorType)
 	if !needsMonitorSockDir(vmmType, mSpec.ExecArgs, true) {
@@ -92,7 +105,7 @@ func (u *Unikontainer) writeMonitorSpec(rootfsParams types.RootfsParams, monRes 
 		return err
 	}
 	if needsMonitorSockDir(vmmType, mSpec.ExecArgs, vmm.SupportsControlSocket()) {
-		return prepareMonitorSockDir(rootfsParams.MonRootfs, mSpec.User)
+		return prepareMonitorSockDir(rootfsParams.MonRootfs, mSpec.monitorUser())
 	}
 
 	return nil

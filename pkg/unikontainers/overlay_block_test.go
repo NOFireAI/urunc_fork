@@ -223,6 +223,29 @@ func TestOverlayBlockGuestFiles(t *testing.T) {
 	_, cmds = old.virtiofsExports()
 	assert.NotContains(t, cmds[0], "--translate-uid")
 
+	// Under a rootless containerd, a volume owned by the namespace's root, the
+	// user who started it, is mapped onto, and virtiofsd keeps no capability.
+	rootless := *o
+	rootless.exports = []overlayBlockExport{{tag: "share0", share: "/urunc-shares/0", dest: "/work/proj", owner: bindMountOwner{}}}
+	rootless.rootless = true
+	_, cmds = rootless.virtiofsExports()
+	assert.Equal(t, []string{vfsd, "--socket-path=/tmp/vfs-share0.sock", "--shared-dir", "/urunc-shares/0",
+		"--cache", "always", "--sandbox", "none",
+		"--translate-uid", "map:1000:0:1", virtiofsdNoFileHandles, virtiofsdNoCaps, "--translate-gid", "map:1000:0:1"}, cmds[0])
+	// virtiofsd takes the last --inode-file-handles, so urunc's comes after the
+	// one of the configured options.
+	handles := rootless
+	handles.vfsdConfig.Options = "--cache always --sandbox none --inode-file-handles=prefer"
+	_, cmds = handles.virtiofsExports()
+	assert.Equal(t, []string{"--inode-file-handles=prefer",
+		"--translate-uid", "map:1000:0:1", virtiofsdNoFileHandles, virtiofsdNoCaps, "--translate-gid", "map:1000:0:1"}, cmds[0][8:])
+	// The same volume under a rootful containerd is root's, and gets no map.
+	rootful := rootless
+	rootful.rootless = false
+	_, cmds = rootful.virtiofsExports()
+	assert.NotContains(t, cmds[0], "--translate-uid")
+	assert.NotContains(t, cmds[0], virtiofsdNoCaps)
+
 	assert.Equal(t, []types.InitrdFile{
 		{Name: "/urunc-rootfs-lower", Data: "block:disk0:ext4\n"},
 		{Name: "/urunc-rootfs-upper", Data: "block:disk1\n"},

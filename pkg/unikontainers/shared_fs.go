@@ -20,12 +20,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	securejoin "github.com/cyphar/filepath-securejoin"
 	pathrs "github.com/cyphar/filepath-securejoin/pathrs-lite"
+	"github.com/moby/sys/userns"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/urunc-dev/urunc/internal/constants"
 	"github.com/urunc-dev/urunc/pkg/unikontainers/hypervisors"
@@ -239,22 +241,34 @@ type bindMountOwner struct {
 //     container runs as root, which reaches the volume with no map;
 //   - the host owner must be non-root: a root-owned source needs no shift, and
 //     with no non-root owner among the volumes there is nothing to map to.
-func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32) []string {
+//
+// rootless is the exception to the second rule. Under a rootless containerd
+// urunc runs in a user namespace whose root is the unprivileged user who
+// started it (see rootlessNS), so that user's own directories are owned by
+// uid 0 there, and a volume owned by 0 is mapped onto like any other.
+// virtiofsd then runs as uid 0 of the namespace with every capability dropped
+// (virtiofsdNoCaps), so it has that user's rights on the volume and no more,
+// as virtiofsd running as any other owner has. It cannot drop them all with
+// file handles on, so they are turned off (virtiofsdNoFileHandles).
+func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32, rootless bool) []string {
 	var args []string
 	if gUID != 0 {
 		for _, o := range owners {
-			if o.uid == 0 {
+			if o.uid == 0 && !rootless {
 				continue
 			}
 			if o.uid != gUID {
 				args = append(args, "--translate-uid", fmt.Sprintf("map:%d:%d:1", gUID, o.uid))
+				if o.uid == 0 {
+					args = append(args, virtiofsdNoFileHandles, virtiofsdNoCaps)
+				}
 			}
 			break
 		}
 	}
 	if gGID != 0 {
 		for _, o := range owners {
-			if o.gid == 0 {
+			if o.gid == 0 && !rootless {
 				continue
 			}
 			if o.gid != gGID {
@@ -264,6 +278,62 @@ func virtiofsIDTranslations(owners []bindMountOwner, gUID, gGID uint32) []string
 		}
 	}
 	return args
+}
+
+// virtiofsdNoCaps drops every capability virtiofsd keeps as uid 0: the list
+// of drop_capabilities in virtiofsd 1.13, and DAC_READ_SEARCH, which it adds
+// for --inode-file-handles. Without CAP_SETPCAP virtiofsd cannot clear its
+// bounding set, but it still drops the rest, and the bounding set matters only
+// to an execve, which virtiofsd never makes.
+const virtiofsdNoCaps = "--modcaps=-chown:-dac_override:-fowner:-fsetid:-setgid:-setuid:-mknod:-setfcap:-dac_read_search"
+
+// virtiofsdNoFileHandles turns file handles off. virtiofsd needs
+// DAC_READ_SEARCH for them and exits when virtiofsdNoCaps drops it. They are
+// off by default in virtiofsd 1.13, but on ("prefer") since 1.14. virtiofsd
+// takes the last value of a repeated option, so this one, which comes after the
+// configured options, wins over theirs.
+const virtiofsdNoFileHandles = "--inode-file-handles=never"
+
+// rootlessNS tells whether urunc runs in a user namespace whose root is an
+// unprivileged user of the namespace above, as under a rootless containerd.
+// userns.RunningInUserNS alone does not say that: it is also true in a
+// namespace whose root has system files of its own to protect (see
+// idZeroUnprivileged).
+func rootlessNS() bool {
+	return userns.RunningInUserNS() &&
+		idZeroUnprivileged("/proc/self/uid_map") &&
+		idZeroUnprivileged("/proc/self/gid_map")
+}
+
+// idZeroUnprivileged tells whether the id map at path, a /proc/<pid>/uid_map or
+// gid_map, maps id 0 alone onto an id other than 0 of the parent namespace, as
+// rootlesskit does. It returns false for the initial namespace, which maps 0
+// onto 0, and for a namespace that maps a range from 0, as an unprivileged LXC
+// container or a Docker userns-remap does: such a namespace has a root of its
+// own, which owns its system files. It also returns false for a map that
+// cannot be read or parsed. Only the parent namespace is seen, not what the
+// parent maps the id onto in turn.
+func idZeroUnprivileged(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			continue
+		}
+		inside, err1 := strconv.ParseUint(f[0], 10, 32)
+		outside, err2 := strconv.ParseUint(f[1], 10, 32)
+		count, err3 := strconv.ParseUint(f[2], 10, 32)
+		if err1 != nil || err2 != nil || err3 != nil {
+			return false
+		}
+		if inside == 0 {
+			return count == 1 && outside != 0
+		}
+	}
+	return false
 }
 
 // virtiofsdTranslateSupport caches, per virtiofsd binary, whether it has the

@@ -93,6 +93,9 @@ type overlayBlockRootfs struct {
 	upper   string
 	exports []overlayBlockExport
 	files   []types.InitrdFile
+	// rootless says that a volume owned by 0 is mapped onto (see
+	// virtiofsIDTranslations).
+	rootless bool
 }
 
 // overlayBlockExport is one directory volume, served by its own virtiofsd.
@@ -149,6 +152,7 @@ func (o *overlayBlockRootfs) preSetup() error {
 	if err != nil {
 		return err
 	}
+	o.rootless = rootlessNS()
 	if len(o.exports) > 0 && !fileExists(o.vfsdConfig.Path) {
 		return fmt.Errorf("%s=%s needs virtiofsd for its directory volumes, and %q is missing",
 			annotRootfsMode, RootfsModeOverlayBlock, o.vfsdConfig.Path)
@@ -208,7 +212,7 @@ func (o *overlayBlockRootfs) virtiofsExports() ([]types.VirtiofsExport, [][]stri
 		if o.vfsdConfig.Options != "" {
 			argv = append(argv, strings.Fields(o.vfsdConfig.Options)...)
 		}
-		argv = append(argv, supportedIDTranslations(o.vfsdConfig.Path, virtiofsIDTranslations([]bindMountOwner{e.owner}, o.containerUID, o.containerGID))...)
+		argv = append(argv, supportedIDTranslations(o.vfsdConfig.Path, virtiofsIDTranslations([]bindMountOwner{e.owner}, o.containerUID, o.containerGID, o.rootless))...)
 		cmds = append(cmds, argv)
 	}
 	return exports, cmds

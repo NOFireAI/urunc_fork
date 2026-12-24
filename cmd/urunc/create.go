@@ -140,7 +140,7 @@ func newUnikontainer(cmd *cli.Command, uruncCfg *unikontainers.UruncConfig) (*un
 // createUnikontainer creates a Unikernel struct from bundle data, initializes
 // its base dir and state.json, sets up terminal if required and spawns reexec
 // process, waits for reexec process to notify, executes CreateRuntime hooks,
-// sends ACK to reexec process
+// sends ACK to reexec process and waits until reexec listens on reexec.sock
 func createUnikontainer(cmd *cli.Command, uruncCfg *unikontainers.UruncConfig) (err error) {
 	unikontainer, err := newUnikontainer(cmd, uruncCfg)
 	if err != nil {
@@ -291,6 +291,19 @@ func createUnikontainer(cmd *cli.Command, uruncCfg *unikontainers.UruncConfig) (
 		return err
 	}
 
+	// urunc start connects to reexec.sock as soon as create returns, so wait
+	// until reexec listens on it. EOF means that reexec exited before that.
+	ready := make([]byte, len(unikontainers.ReexecStarted))
+	_, err = io.ReadFull(initSockParent, ready)
+	if err != nil {
+		err = fmt.Errorf("failed to read ready message from reexec process: %w", err)
+		return err
+	}
+	if string(ready) != string(unikontainers.ReexecStarted) {
+		err = fmt.Errorf("received unexpected message from reexec process: %s", ready)
+		return err
+	}
+
 	metrics.Capture(m.TS08)
 
 	return err
@@ -356,10 +369,10 @@ func handleNsenterRet(initSock *os.File, reexec *exec.Cmd) (int, error) {
 	return pid.Stage2Pid, nil
 }
 
-// reexecUnikontainer gets a Unikernel struct from state.json,
-// sends ReexecStarted message to init.sock,
-// waits AckReexec message on urunc.sock,
-// waits StartExecve message on urunc.sock,
+// reexecUnikontainer waits AckReexec message on init.sock,
+// gets a Unikernel struct from state.json, executes CreateContainer hooks,
+// listens on reexec.sock and sends ReexecStarted message to init.sock,
+// waits StartExecve message on reexec.sock,
 // executes Prestart hooks and finally execve's the unikernel vmm.
 func reexecUnikontainer(cmd *cli.Command) error {
 	// We need containerID here for filesystem paths.
@@ -381,6 +394,9 @@ func reexecUnikontainer(cmd *cli.Command) error {
 	if err != nil {
 		return fmt.Errorf("unable to convert _LIBCONTAINER_INITPIPE: %w", err)
 	}
+	// Hooks must not inherit the init pipe. A hook that outlives reexec would
+	// keep it open, and urunc create would never see EOF if reexec fails.
+	unix.CloseOnExec(initFd)
 	initPipe := os.NewFile(uintptr(initFd), "initpipe")
 	metrics.Capture(m.TS05)
 
@@ -394,18 +410,12 @@ func reexecUnikontainer(cmd *cli.Command) error {
 	if msg != string(unikontainers.AckReexec) {
 		return fmt.Errorf("received unexpected message: %s", msg)
 	}
-	err = initPipe.Close()
-	if err != nil {
-		return fmt.Errorf("close init pipe: %w", err)
-	}
 	metrics.Capture(m.TS09)
 
-	// get Unikontainer data from state.json
-	// TODO: We need to find a better way to synchronize and make sure
-	// the pid is written from urunc create. Right now we rely on receiving
-	// the AckReexec message, however this is not optimal and we might lose
-	// time because urunc create tries to write in a socket that the reexec
-	// process has not created yet.
+	// get Unikontainer data from state.json. urunc create writes it before
+	// it sends AckReexec. The init pipe stays open until reexec listens on
+	// reexec.sock. If reexec returns early, its exit closes the pipe and urunc
+	// create fails on EOF.
 	unikontainer, err := getUnikontainer(cmd)
 	if err != nil {
 		return err
@@ -423,6 +433,17 @@ func reexecUnikontainer(cmd *cli.Command) error {
 	err = unikontainer.CreateListener(unikontainers.FromReexec)
 	if err != nil {
 		return fmt.Errorf("error creating listener on reexec socket: %w", err)
+	}
+	// urunc create returns only after this message, so urunc start cannot
+	// connect to reexec.sock before it listens.
+	_, err = initPipe.Write([]byte(unikontainers.ReexecStarted))
+	if err != nil {
+		_ = unikontainer.DestroyListener(unikontainers.FromReexec)
+		return fmt.Errorf("failed to send ready message to init socket: %w", err)
+	}
+	err = initPipe.Close()
+	if err != nil {
+		logrus.WithError(err).Warn("failed to close init pipe")
 	}
 	awaitErr := unikontainer.AwaitMsg(unikontainers.StartExecve)
 	// Before checking for any errors, make sure to clean up the socket

@@ -65,7 +65,7 @@ RUN cp /firecracker .
 FROM alpine:3.21@sha256:b6a6be0ff92ab6db8acd94f5d1b7a6c2f0f5d10ce3c24af348d333ac6da80685 AS cloud-hypervisor-builder
 RUN apk update && apk add --no-cache curl tar
 RUN ARCH=$(uname -m) && \
-    VERSION="v50.0" && \
+    VERSION="v54.0" && \
     RELEASE_URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases" && \
     if [ "${ARCH}" = "x86_64" ]; then BIN=cloud-hypervisor-static; fi && \
     if [ "${ARCH}" = "aarch64" ]; then BIN=cloud-hypervisor-static-aarch64; fi && \
@@ -95,6 +95,67 @@ RUN ARCH=$(uname -m) && \
 WORKDIR /artifacts
 RUN cp /hluk .
 
+FROM alpine:3.21@sha256:b6a6be0ff92ab6db8acd94f5d1b7a6c2f0f5d10ce3c24af348d333ac6da80685 AS hvi-builder
+RUN apk update && apk add --no-cache curl tar
+# The version and the sha256 of each tarball describe one release, so a bump
+# changes all three together.
+ARG HVI_VERSION=0.1.0-rc.5
+ARG HVI_SHA256_X86_64=23437f5649c064d2178c42a0dadfd65086f2aed221b75eb5a7fb583f6b6cdaa7
+ARG HVI_SHA256_AARCH64=5a949f208aaf8df1006c8c61148c464eb8561ae1c1881e1ec16d6aedf5f82792
+RUN ARCH=$(uname -m) && \
+    RELEASE_URL="https://github.com/brig-sh/hvi-vmm/releases" && \
+    ASSET="hvi-${HVI_VERSION}-${ARCH}-unknown-linux-musl.tar.gz" && \
+    if [ "${ARCH}" = "x86_64" ]; then SHA256="${HVI_SHA256_X86_64}"; fi && \
+    if [ "${ARCH}" = "aarch64" ]; then SHA256="${HVI_SHA256_AARCH64}"; fi && \
+    curl -fL -o "${ASSET}" "${RELEASE_URL}/download/v${HVI_VERSION}/${ASSET}" && \
+    echo "${SHA256}  ${ASSET}" | sha256sum -c - && \
+    tar xzf "${ASSET}" hvi && \
+    test -x hvi
+WORKDIR /artifacts
+RUN cp /hvi .
+
+# The kernel and the initrd that boot an unmodified container image
+# (com.urunc.unikernel.bootKernel and bootInitrd), pulled by digest as one
+# artifact. Each digest names the artifact of one architecture.
+#
+# The initrd is urunit, and its exec agent has to speak the protocol of the
+# urunc built above. So a move of packaging/container-initrd/urunit.pin needs
+# an artifact built from that urunit, and its digests here. When the
+# artifact's bundle.json records the urunit it was built from, the build
+# fails unless that is the commit urunit.pin names.
+FROM alpine:3.21@sha256:b6a6be0ff92ab6db8acd94f5d1b7a6c2f0f5d10ce3c24af348d333ac6da80685 AS guest-builder
+RUN apk update && apk add --no-cache curl jq tar
+ARG ORAS_VERSION=1.3.4
+ARG GUEST_ASSETS_REPO=ghcr.io/brig-sh/boot-assets
+ARG GUEST_ASSETS_DIGEST_X86_64=sha256:a220c1481f288301fa0ec607bd1c441d81d46e7212438542bba54a312d377bee
+ARG GUEST_ASSETS_DIGEST_AARCH64=sha256:1676cc74b6c7ded2f56dec9cfef6683f31d70d8b8a856722d55478777814be14
+COPY packaging/container-initrd/urunit.pin /urunit.pin
+RUN ARCH=$(uname -m) && \
+    if [ "${ARCH}" = "x86_64" ]; then GOARCH=amd64; DIGEST="${GUEST_ASSETS_DIGEST_X86_64}"; KERNEL=bzImage; fi && \
+    if [ "${ARCH}" = "aarch64" ]; then GOARCH=arm64; DIGEST="${GUEST_ASSETS_DIGEST_AARCH64}"; KERNEL=Image; fi && \
+    RELEASE_URL="https://github.com/oras-project/oras/releases" && \
+    ASSET="oras_${ORAS_VERSION}_linux_${GOARCH}.tar.gz" && \
+    curl -fL -o "${ASSET}" "${RELEASE_URL}/download/v${ORAS_VERSION}/${ASSET}" && \
+    curl -fL -o checksums.txt "${RELEASE_URL}/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_checksums.txt" && \
+    grep " ${ASSET}\$" checksums.txt | sha256sum -c - && \
+    tar xzf "${ASSET}" oras && \
+    mkdir -p /pulled /artifacts/guest && \
+    cd /pulled && \
+    /oras pull "${GUEST_ASSETS_REPO}@${DIGEST}" && \
+    test -s "${KERNEL}" && test -s container-initrd && test -s bundle.json && \
+    . /urunit.pin && \
+    if jq -e '.sources | has("urunit")' bundle.json > /dev/null; then \
+        ASSETS_URUNIT_REF="$(jq -r '.sources.urunit.ref // empty' bundle.json)" && \
+        if [ "${ASSETS_URUNIT_REF}" != "${URUNIT_REF}" ]; then \
+            echo "ERROR: the guest assets carry urunit '${ASSETS_URUNIT_REF}', but urunit.pin names ${URUNIT_REF}" >&2; \
+            exit 1; \
+        fi; \
+        echo "The guest assets carry urunit ${ASSETS_URUNIT_REF}, the commit urunit.pin names"; \
+    else \
+        echo "The guest assets record no urunit commit, so the initrd is not checked against urunit.pin"; \
+    fi && \
+    cp "${KERNEL}" container-initrd /artifacts/guest/
+
 FROM quay.io/kata-containers/kata-deploy:3.15.0@sha256:fbab8bdbe910b52cf9396261f887f894cd3e71f86abe68ec11595ab7628b4a10 AS qemu-builder
 WORKDIR /artifacts
 RUN ARCH=$(uname -m) && \
@@ -110,6 +171,8 @@ COPY --from=qemu-builder /opt/kata-artifacts/opt/kata/libexec/virtiofsd /urunc-a
 COPY --from=firecracker-builder /artifacts /urunc-artifacts/hypervisors
 COPY --from=cloud-hypervisor-builder /artifacts /urunc-artifacts/hypervisors
 COPY --from=hluk-builder /artifacts /urunc-artifacts/hypervisors
+COPY --from=hvi-builder /artifacts /urunc-artifacts/hypervisors
+COPY --from=guest-builder /artifacts/guest /urunc-artifacts/share/guest
 COPY --from=urunc-builder /artifacts/dist /urunc-artifacts
 
 RUN apk update && \
